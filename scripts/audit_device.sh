@@ -59,6 +59,7 @@ collect_wlan_versions() {
         if [ -r "$path" ]; then
             printf '%s=' "$path"
             cat "$path"
+            printf '\n'
         fi
     done
 }
