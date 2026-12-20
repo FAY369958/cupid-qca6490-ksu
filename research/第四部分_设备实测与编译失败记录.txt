@@ -119,6 +119,22 @@ radiotap元数据是否合理。
 
 目前历史材料不足以证明小米12已经通过以上全部验证。
 
+2026-12-20当前手机iw实测补充：
+
+[驱动声明] Supported interface modes包含monitor；valid interface combinations允许#{ monitor } <= 3，total <= 3，#channels <= 2。
+
+[当前状态] iw dev仅显示wlan0和p2p0为managed、wifi-aware0为NAN，没有已经存在的Monitor接口。
+
+[驱动声明] Supported commands包含new_interface、set_interface、frame、remain_on_channel和set_channel。
+
+[能力边界] Supported TX frame types列出IBSS、managed、AP、P2P-client和P2P-GO，但未列出monitor。这表示驱动没有向nl80211声明Monitor管理帧发送类型，不等于已经实测发送失败。
+
+[能力边界] 上述TX frame types只描述nl80211管理帧发送接口，不能用来证明或否定Monitor任意Raw DATA TX。
+
+[组合限制] 当前列出的接口组合没有Monitor与managed/AP/P2P的混合项，不能假定在已连接的wlan0上能够无影响地并行增加Monitor接口。
+
+[待验证] 尚未实际创建Monitor接口并确认接收帧、信道、radiotap和稳定性；管理帧TX与Monitor任意Raw TX仍未实测。
+
 ==================================================
 二十五、管理帧与驱动接口兼容性问题
 

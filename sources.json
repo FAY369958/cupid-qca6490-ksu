@@ -14,7 +14,14 @@
     "firmware_version": "2.0.0.2.51.0",
     "stock_module_sha256": "4a402e53bd749e4f5202fa9251ca4749495e627915febff027a3282d058a30e4",
     "stock_module_vermagic": "5.10.43-gki-g4a81d5d6446c",
-    "status": "baseline_audited"
+    "status": "baseline_audited",
+    "wireless_validation": {
+      "monitor_mode_advertised": true,
+      "monitor_management_tx_frame_types_advertised": false,
+      "monitor_rx_validated": false,
+      "management_tx_validated": false,
+      "raw_tx_validated": false
+    }
   },
   "historical_baseline": {
     "system_version": "V13.0.28.0.SLCCNXM",
