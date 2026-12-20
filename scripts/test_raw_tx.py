@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import socket
 import struct
@@ -31,6 +32,7 @@ FRAME_COUNT = 3
 FRAME_INTERVAL = 0.25
 COMMAND_TIMEOUT = 8
 SEND_TIMEOUT = 2
+ACK_TIMEOUT = 0.75
 WATCHDOG_SECONDS = 30
 
 
@@ -106,22 +108,50 @@ def read_tx_stats(interface):
     return stats
 
 
-def build_frame(source, run_id, index):
+def build_frame(source, access_point, run_id, index):
     # 不附带 FCS；radiotap 仅含标准 8 字节头，由驱动/固件处理空口发送参数。
     radiotap = struct.pack("<BBHI", 0, 0, 8, 0)
-    destination = b"\xff" * 6
-    frame_control = 0x0008  # Data，非 deauth，非管理帧。
+    frame_control = 0x0108  # Data + ToDS；RA/DA 均为当前自家 AP，非 deauth。
     sequence = (int(time.time() * 1000) + index) & 0x0FFF
     header = (
         struct.pack("<HH", frame_control, 0)
-        + destination
+        + access_point
         + source
-        + source
+        + access_point
         + struct.pack("<H", sequence << 4)
     )
     llc_snap = bytes.fromhex("aaaa0300000088b5")  # 本地实验 EtherType 0x88B5。
     payload = ("CUPID-QCA6490-RAWTX:%s:%d" % (run_id, index + 1)).encode("ascii")
     return radiotap + header + llc_snap + payload, sequence
+
+
+def wait_for_ack(sock, source):
+    deadline = time.monotonic() + ACK_TIMEOUT
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        readable, _, _ = select.select([sock], [], [], remaining)
+        if not readable:
+            return None
+        packet, address = sock.recvfrom(65535)
+        if len(address) > 2 and address[2] == getattr(socket, "PACKET_OUTGOING", 4):
+            continue
+        if len(packet) < 12:
+            continue
+        radiotap_length = struct.unpack_from("<H", packet, 2)[0]
+        if radiotap_length < 8 or len(packet) < radiotap_length + 10:
+            continue
+        frame_control = struct.unpack_from("<H", packet, radiotap_length)[0]
+        if frame_control & 0x00FC != 0x00D4:  # 802.11 Control / ACK。
+            continue
+        if packet[radiotap_length + 4:radiotap_length + 10] != source:
+            continue
+        return {
+            "length": len(packet),
+            "radiotap_length": radiotap_length,
+            "hex": packet.hex(),
+        }
 
 
 def write_json(path, result):
@@ -206,16 +236,16 @@ def main():
     run_id = secrets.token_hex(6)
     result = {
         "schema": 1,
-        "test": "cupid_qca6490_af_packet_radiotap_data_tx",
+        "test": "cupid_qca6490_af_packet_radiotap_data_tx_ap_ack",
         "run_id": run_id,
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "frame_limit": FRAME_COUNT,
-        "frame_type": "802.11 Data + LLC/SNAP EtherType 0x88B5",
+        "frame_type": "802.11 Data ToDS to current own AP + LLC/SNAP EtherType 0x88B5",
         "radiotap_length": 8,
         "fcs_appended": False,
         "deauth_sent": False,
         "ota_verified": False,
-        "ota_note": "本脚本不接收空口回证；send() 成功和 tx_packets 增长均不等于 OTA 成功。",
+        "ota_note": "仅以自家 AP 发给本次随机源 MAC 的匹配 ACK 作为 OTA 证据；send() 和 tx_packets 均不是 OTA 证据。",
         "frames": [],
         "restore_required": False,
     }
@@ -224,7 +254,7 @@ def main():
     exit_code = 0
 
     print("测试目录：%s" % out_dir)
-    print("最多发送 3 个普通 Data 帧；不抓包、不发送 deauth，30 秒看门狗。")
+    print("最多向当前自家 AP 发送 3 个单播 Data 帧；每帧仅等待 0.75 秒 ACK，不发送 deauth。")
 
     try:
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGALRM):
@@ -261,10 +291,18 @@ def main():
             raise TestFailure("无法确认原 Wi-Fi 开关状态。")
 
         baseline_iw = checked_command([IW, "dev"])
+        baseline_link = checked_command([IW, "dev", "wlan0", "link"])
         interfaces = parse_iw_dev(baseline_iw)
         baseline_channel = interfaces.get("wlan0", {}).get("channel")
         if baseline_channel is None:
             raise TestFailure("未读取到 wlan0 当前信道；请先连接自己的 Wi-Fi 再运行。")
+        ap_match = re.search(r"Connected to\s+([0-9a-fA-F:]{17})", baseline_link)
+        if not ap_match:
+            raise TestFailure("未读取到当前自家 AP 的 BSSID；请先连接 Wi-Fi 再运行。")
+        ap_text = ap_match.group(1).lower()
+        if not valid_source_mac(ap_text):
+            raise TestFailure("当前 AP BSSID 不是有效单播地址。")
+        access_point = bytes.fromhex(ap_text.replace(":", ""))
         baseline_source = interfaces.get("wlan0", {}).get("address")
         result.update(
             {
@@ -277,7 +315,9 @@ def main():
                 "original_con_mode": original_con_mode,
                 "original_wifi_on": original_wifi_on,
                 "baseline_iw_dev": baseline_iw,
+                "baseline_link": baseline_link,
                 "channel": baseline_channel,
+                "access_point_mac": ap_text,
             }
         )
         write_json(result_path, result)
@@ -343,7 +383,7 @@ def main():
         result["tx_statistics_before"] = read_tx_stats(monitor_interface)
         write_json(result_path, result)
         for index in range(FRAME_COUNT):
-            frame, sequence = build_frame(source, run_id, index)
+            frame, sequence = build_frame(source, access_point, run_id, index)
             frame_result = {
                 "index": index + 1,
                 "sequence": sequence,
@@ -368,11 +408,15 @@ def main():
             write_json(result_path, result)
             if sent != len(frame):
                 raise TestFailure("第 %d 帧发生短写：%s/%s" % (index + 1, sent, len(frame)))
-            print("第 %d 帧：send()=%d/%d（仅表示主机发送调用接受）" % (index + 1, sent, len(frame)))
+            frame_result["ack"] = wait_for_ack(sock, source)
+            write_json(result_path, result)
+            print(
+                "第 %d 帧：send()=%d/%d，匹配 ACK=%s"
+                % (index + 1, sent, len(frame), "是" if frame_result["ack"] else "否")
+            )
             if index + 1 < FRAME_COUNT:
                 time.sleep(FRAME_INTERVAL)
 
-        time.sleep(0.5)
         result["tx_statistics_after"] = read_tx_stats(monitor_interface)
         signal.alarm(0)
     except Exception as exc:
@@ -396,6 +440,7 @@ def main():
                 exit_code = 2
 
     accepted = sum(frame.get("send_ok") is True for frame in result["frames"])
+    acknowledged = sum(frame.get("ack") is not None for frame in result["frames"])
     attempted = sum(frame.get("attempted") is True for frame in result["frames"])
     before = result.get("tx_statistics_before", {}).get("tx_packets")
     after = result.get("tx_statistics_after", {}).get("tx_packets")
@@ -403,14 +448,18 @@ def main():
     result["assessment"] = {
         "attempted_frames": attempted,
         "send_calls_accepted": accepted,
+        "matching_ap_acks": acknowledged,
         "tx_packets_before": before,
         "tx_packets_after": after,
         "tx_packets_delta": delta,
         "tx_counter_advanced": delta is not None and delta > 0,
-        "ota_verified": False,
+        "ota_verified": acknowledged > 0,
     }
+    result["ota_verified"] = acknowledged > 0
     if result.get("restore", {}).get("ok") is False:
         result["status"] = "restore_failed"
+    elif accepted == FRAME_COUNT and acknowledged > 0:
+        result["status"] = "ota_ap_ack_verified"
     elif accepted == FRAME_COUNT:
         result["status"] = "host_tx_completed_ota_unverified"
     else:
@@ -418,10 +467,13 @@ def main():
     result["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     write_json(result_path, result)
 
-    print("发送调用接受：%d/%d；tx_packets 增量：%s" % (accepted, FRAME_COUNT, delta))
+    print("发送调用接受：%d/%d；匹配 AP ACK：%d；tx_packets 增量：%s" % (accepted, FRAME_COUNT, acknowledged, delta))
     if result.get("restore"):
         print("自动恢复：%s" % ("通过" if result["restore"]["ok"] else "失败，请查看 restore.log"))
-    print("空口注入：尚未验证，需要自己的第二台监听设备确认唯一标记 %s。" % run_id)
+    if acknowledged > 0:
+        print("空口注入：已收到自家 AP 对本次随机源 MAC 的 ACK，OTA 得到确认。")
+    else:
+        print("空口注入：未收到匹配 ACK，本次不能确认 OTA；这不等于已证明发送失败。")
     print("结果文件：%s" % result_path)
     print("结果含本机 MAC 和测试帧，公开分享前请检查。")
     return exit_code
