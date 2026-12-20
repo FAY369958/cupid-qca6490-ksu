@@ -17,6 +17,7 @@
     "status": "baseline_audited",
     "wireless_validation": {
       "monitor_mode_advertised": true,
+      "nl80211_monitor_interface_add": "failed_einval",
       "monitor_management_tx_frame_types_advertised": false,
       "monitor_rx_validated": false,
       "management_tx_validated": false,

@@ -135,6 +135,10 @@ radiotap元数据是否合理。
 
 [待验证] 尚未实际创建Monitor接口并确认接收帧、信道、radiotap和稳定性；管理帧TX与Monitor任意Raw TX仍未实测。
 
+[实测失败] 保持当前Wi-Fi运行时执行iw phy phy0 interface add mon0 type monitor返回Invalid argument (-22)，随后删除mon0返回No such device (-19)，说明mon0未创建。该结果只代表本次nl80211标准接口添加路径失败，不能证明厂商con_mode监听路径也失败。
+
+[待验证] 用户提供了厂商con_mode=4进入监听、con_mode=0恢复正常的设备命令。scripts/test_monitor_rx.sh将使用这一路径进行被动抓包，并在退出、报错或中断时恢复原con_mode和Wi-Fi开关；目前尚未取得该脚本的设备运行结果。
+
 ==================================================
 二十五、管理帧与驱动接口兼容性问题
 
