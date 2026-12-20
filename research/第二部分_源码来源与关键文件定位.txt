@@ -1,0 +1,296 @@
+小米12（cupid）内置QCA6490无线网卡研究总档案
+
+第二部分：源码来源、固定版本与关键文件定位
+
+==================================================
+七、小米12官方内核源码
+
+官方仓库：
+
+https://github.com/MiCode/Xiaomi_Kernel_OpenSource
+
+历史研究使用的分支：
+
+zeus-s-oss
+
+分支链接：
+
+https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/zeus-s-oss
+
+历史记录的Commit：
+
+7d10d738b2c4299f3b8549c61a01ece39f19c788
+
+Commit链接：
+
+https://github.com/MiCode/Xiaomi_Kernel_OpenSource/commit/7d10d738b2c4299f3b8549c61a01ece39f19c788
+
+说明：
+
+该官方仓库的zeus-s-oss分支是小米12/小米12 Pro Android 12内核源码的重要入口。
+
+历史记录中的Commit需要在实际拉取时再次确认是否仍对应目标分支，以及是否与当前设备版本完全匹配。
+
+不能只根据仓库名称判断源码正确，必须核对：
+
+分支
+
+Commit
+
+内核版本
+
+设备配置
+
+编译配置
+
+无线驱动版本
+
+==================================================
+八、小米12无线驱动源码快照
+
+历史审计记录中保存了两个短版本标识：
+
+QCACLD-3.0：
+
+ac312f8b
+
+Qualcomm Common DP：
+
+5ae9b522
+
+这两个标识是之前研究时固定使用的源码快照标识。
+
+重要说明：
+
+目前保留的历史材料没有完整保存这两个源码仓库的remote URL和40位完整Commit SHA。
+
+因此：
+不能自行猜测仓库地址。
+不能把其他设备的QCACLD源码冒充小米12原厂源码。
+不能把短SHA直接当作完整Commit。
+
+后续必须从此前的构建workspace、Git remote、manifest或git log中恢复：
+
+QCACLD仓库完整地址。
+
+QCACLD完整Commit SHA。
+
+Common DP仓库完整地址。
+
+Common DP完整Commit SHA。
+
+两者是否来自同一套Qualcomm发布版本。
+
+对应的固件版本。
+
+历史工作目录记录：
+
+~/cupid-kernel-lab/src/xiaomi-cupid-full/kernel
+
+之前构建环境还出现过：
+
+/work/src/cupid-droidspaces-workspace
+
+这些目录是历史工作路径，不代表当前仍然存在。
+
+==================================================
+九、小米12源码中需要重点研究的目录
+
+以下是后续源码审计的重点目录和对象。
+
+A. QCACLD-3.0
+
+drivers/staging/qcacld-3.0/
+
+重点研究层：
+
+core/hdd/
+core/dp/
+core/wma/
+core/mac/
+core/sme/
+
+其中HDD层负责Linux无线接口与驱动功能之间的衔接。
+
+需要重点确认：
+
+Monitor接口的创建与删除
+
+Monitor RX回调
+
+STA接口发送回调
+
+cfg80211操作
+
+管理帧发送入口
+
+设备能力和固件服务检查
+
+B. Qualcomm Common DP
+
+drivers/staging/qca-wifi-host-cmn/dp/
+
+重点研究：
+
+dp/wifi3.0/
+
+dp/wifi3.0/li/
+
+dp/inc/
+
+dp/htt/
+
+尤其注意：
+LI架构代码与普通数据发送、描述符处理和TX完成路径之间的关系。
+
+C. Linux无线子系统
+
+net/wireless/
+include/net/cfg80211.h
+include/net/mac80211.h
+
+研究目的：
+明确Linux无线接口向厂商驱动提供的标准能力边界。
+
+==================================================
+十、POCO F5参考设备
+
+最后讨论的参考手机：
+
+POCO F5
+
+设备代号：
+
+marble
+
+SoC：
+
+Qualcomm SM7475-AB Snapdragon 7+ Gen 2
+
+历史研究记录中的无线芯片：
+
+QCA6490
+
+驱动家族：
+
+QCACLD-3.0
+
+内核：
+
+Linux 5.10系列
+
+参考仓库：
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble
+
+固定Commit：
+
+55417003ac8b26c09738da5585035a4a72f0e785
+
+固定Commit链接：
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/tree/55417003ac8b26c09738da5585035a4a72f0e785
+
+设备资料：
+
+https://blob.lineageos.org/preview/wiki/519000/devices/marble/variant1/
+
+注意：
+
+POCO F5是参考源码设备，不是小米12的替代内核。
+
+两台设备虽然都涉及QCA6490和QCACLD-3.0，但SoC、固件、设备树、KMI、模块符号和驱动版本可能不同。
+
+只能进行源码结构和接口对比，不能直接把POCO F5的无线模块刷入小米12。
+
+==================================================
+十一、POCO F5已经定位的关键源码文件
+
+以下路径已经通过GitHub源码搜索定位到固定Commit。
+
+A. Monitor RX
+
+drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_rx_monitor.c
+
+drivers/staging/qcacld-3.0/core/hdd/src/wlan_hdd_rx_monitor.h
+
+B. QCACLD构建入口
+
+drivers/staging/qcacld-3.0/Kbuild
+
+drivers/staging/qcacld-3.0/wlan_qcacld3_modules.bzl
+
+C. HTT Monitor RX
+
+drivers/staging/qcacld-3.0/core/dp/htt/htt_monitor_rx.c
+
+D. Common DP LI发送路径
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_tx.c
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_tx.h
+
+E. LI架构初始化
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li.c
+
+F. Common DP架构分派
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/dp_arch_ops.c
+
+G. CDP架构类型定义
+
+drivers/staging/qca-wifi-host-cmn/dp/inc/cdp_txrx_cmn_reg.h
+
+固定Commit源码链接示例：
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/blob/55417003ac8b26c09738da5585035a4a72f0e785/drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_tx.c
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/blob/55417003ac8b26c09738da5585035a4a72f0e785/drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/dp_arch_ops.c
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/blob/55417003ac8b26c09738da5585035a4a72f0e785/drivers/staging/qcacld-3.0/Kbuild
+
+==================================================
+十二、POCO F5源码中已经确认的架构信息
+
+在固定Commit中，已经定位到：
+
+CDP_ARCH_TYPE_LI
+
+以及：
+
+dp_initialize_arch_ops_li()
+
+和：
+
+dp_tx_hw_enqueue_li()
+
+其中：
+
+dp_initialize_arch_ops_li() 负责初始化LI架构相关的操作函数。
+
+其TX入队操作指向：
+
+dp_tx_hw_enqueue_li()
+
+这说明POCO F5参考源码中确实存在LI架构的数据发送实现。
+
+它是咱们后续比较小米12 Common DP源码的重要线索。
+
+但是：
+
+LI普通数据TX入队，不等于Monitor任意原始帧TX。
+
+必须继续区分：
+
+普通MSDU发送
+
+RAW DATA处理
+
+管理帧发送
+
+Monitor接收
+
+Monitor接口原始帧发送
+
+第二部分结束。

@@ -1,0 +1,270 @@
+小米12（cupid）内置QCA6490无线网卡研究总档案
+
+第六部分：实际源码片段、文件校验标识和后续对照入口
+
+注意：以下代码来自POCO F5参考仓库的固定Commit，不是小米12原厂源码。
+
+仓库：Pzqqt/android_kernel_xiaomi_marble
+
+Commit：55417003ac8b26c09738da5585035a4a72f0e785
+
+==================================================
+四十二、实际源码：LI架构分派
+
+文件：
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/dp_arch_ops.c
+
+GitHub：
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/blob/55417003ac8b26c09738da5585035a4a72f0e785/drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/dp_arch_ops.c
+
+已核对的代码：
+
+qdf_size_t dp_get_soc_context_size(uint16_t device_id) {
+    switch (cdp_get_arch_type_from_devid(device_id)) {
+#ifdef CONFIG_LITHIUM
+    case CDP_ARCH_TYPE_LI:
+        return dp_get_soc_context_size_li();
+#endif
+
+#ifdef CONFIG_BERYLLIUM
+    case CDP_ARCH_TYPE_BE:
+        return dp_get_soc_context_size_be();
+#endif
+    default:
+        QDF_BUG(0);
+    }
+
+    return 0;
+}
+
+另外：
+
+void dp_configure_arch_ops(struct dp_soc *soc) {
+    dp_initialize_default_arch_ops(&soc->arch_ops);
+
+    switch (cdp_get_arch_type_from_devid(soc->device_id)) {
+#ifdef CONFIG_LITHIUM
+    case CDP_ARCH_TYPE_LI:
+        dp_initialize_arch_ops_li(&soc->arch_ops);
+        break;
+#endif
+    }
+}
+
+研究结论：
+
+该代码根据设备架构类型选择对应的数据路径实现。
+
+这是POCO F5参考源码中LI架构初始化的重要证据。
+
+==================================================
+四十三、实际源码：LI操作函数初始化
+
+文件：
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li.c
+
+GitHub：
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/blob/55417003ac8b26c09738da5585035a4a72f0e785/drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li.c
+
+已核对代码：
+
+void dp_initialize_arch_ops_li(struct dp_arch_ops *arch_ops) {
+#ifndef QCA_HOST_MODE_WIFI_DISABLED
+    arch_ops->tx_hw_enqueue = dp_tx_hw_enqueue_li;
+    arch_ops->dp_rx_process = dp_rx_process_li;
+    arch_ops->tx_comp_get_params_from_hal_desc = dp_tx_comp_get_params_from_hal_desc_li;
+    arch_ops->dp_tx_process_htt_completion = dp_tx_process_htt_completion_li;
+#endif
+}
+
+研究意义：
+
+LI架构初始化时将TX入队操作绑定到：
+
+dp_tx_hw_enqueue_li
+
+并将接收处理绑定到：
+
+dp_rx_process_li
+
+这证明该参考代码具有独立LI数据路径操作表。
+
+不能据此推断Monitor任意帧发送已经实现。
+
+==================================================
+四十四、实际源码：CDP架构类型
+
+文件：
+
+drivers/staging/qca-wifi-host-cmn/dp/inc/cdp_txrx_cmn_reg.h
+
+GitHub：
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/blob/55417003ac8b26c09738da5585035a4a72f0e785/drivers/staging/qca-wifi-host-cmn/dp/inc/cdp_txrx_cmn_reg.h
+
+已核对代码：
+
+enum cdp_arch_type {
+    CDP_ARCH_TYPE_NONE = -1,
+    CDP_ARCH_TYPE_LI,
+    CDP_ARCH_TYPE_BE,
+};
+
+源码注释说明：
+
+CDP_ARCH_TYPE_LI - for lithium
+CDP_ARCH_TYPE_BE - for beryllium
+
+研究意义：
+
+LI和BE是不同的数据路径架构类型。
+
+后续不能将BE架构的TX实现直接假设为LI架构也具备。
+
+==================================================
+四十五、实际源码：Monitor RX构建入口
+
+文件：
+
+drivers/staging/qcacld-3.0/Kbuild
+
+GitHub：
+
+https://github.com/Pzqqt/android_kernel_xiaomi_marble/blob/55417003ac8b26c09738da5585035a4a72f0e785/drivers/staging/qcacld-3.0/Kbuild
+
+已核对代码：
+
+ifeq ($(CONFIG_FEATURE_MONITOR_MODE_SUPPORT), y)
+HDD_OBJS += $(HDD_SRC_DIR)/wlan_hdd_rx_monitor.o
+endif
+
+同一文件中HTT部分：
+
+ifeq ($(CONFIG_FEATURE_MONITOR_MODE_SUPPORT), y)
+HTT_OBJS += $(HTT_DIR)/htt_monitor_rx.o
+endif
+
+研究结论：
+
+Monitor RX相关对象受到：
+
+CONFIG_FEATURE_MONITOR_MODE_SUPPORT
+
+控制。
+
+当该配置启用时，构建系统会将相应对象加入编译目标。
+
+重要限制：
+
+这只是Monitor RX相关对象的构建证据。
+
+不能证明：
+
+小米12已经启用该配置。
+
+当前固件支持全部Monitor功能。
+
+Monitor接口存在任意原始帧发送入口。
+
+==================================================
+四十六、已经取得的Git对象SHA
+
+以下是本次从POCO F5固定Commit中读取文件时得到的Git Blob SHA。
+
+dp_arch_ops.c：
+
+c229fe1b17ed9e91259ea0569cbce0e9041738b0
+
+dp_li.c：
+
+8aecaf7eb152f9426782152a21f3074417fa76a1
+
+cdp_txrx_cmn_reg.h：
+
+0386e30f0d87420b320e7dd5e5f16fdaf5a5a05a
+
+QCACLD Kbuild：
+
+9fbd8b0fa2cc80443a4dafd37cfcec596c26c1c9
+
+wlan_hdd_rx_monitor.h：
+
+d3b96d8177bf25687029c59e8901eff977167af1
+
+说明：
+
+这些是POCO F5仓库中对应文件的Git Blob SHA，不是小米12源码的SHA。
+
+==================================================
+四十七、后续必须获取的真正小米12源码文件
+
+需要从小米12原厂源码树中获取并归档：
+
+QCACLD-3.0 Kbuild。
+
+QCACLD-3.0 Kconfig。
+
+HDD Monitor相关源文件。
+
+HDD网络设备操作函数。
+
+cfg80211相关实现。
+
+管理帧发送实现。
+
+HTT相关源文件。
+
+Common DP架构分派文件。
+
+LI相关TX文件。
+
+RAW DATA相关文件。
+
+WMI服务能力定义。
+
+对应设备的固件版本信息。
+
+特别需要恢复：
+
+QCACLD历史短Commit：ac312f8b
+
+Common DP历史短Commit：5ae9b522
+
+这两个短Commit的完整仓库地址及40位SHA仍需从原始构建环境恢复。
+
+==================================================
+四十八、源码对照的最终原则
+
+POCO F5参考源码：
+
+用于理解代码结构和对照实现。
+
+小米12原厂源码：
+
+用于真正编译小米12内核和驱动。
+
+不能将参考源码中存在的函数直接当成小米12已有函数。
+
+不能将不同分支的头文件、结构体和函数实现随意拼接。
+
+任何补丁必须记录：
+
+来源仓库
+
+来源Commit
+
+目标文件
+
+修改原因
+
+目标源码对应位置
+
+编译结果
+
+模块兼容性结果
+
+第六部分结束。

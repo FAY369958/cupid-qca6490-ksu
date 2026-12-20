@@ -1,0 +1,21 @@
+name: research-validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate shell syntax
+        run: |
+          bash -n scripts/package_ksu.sh
+          sh -n scripts/audit_device.sh ksu/customize.sh ksu/post-fs-data.sh
+      - name: Validate source manifest
+        run: python3 scripts/check_sources.py
+      - name: Check whitespace errors
+        run: git diff --check "$(git mktree </dev/null)" HEAD

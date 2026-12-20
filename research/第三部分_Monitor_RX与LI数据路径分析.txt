@@ -1,0 +1,350 @@
+小米12（cupid）内置QCA6490无线网卡研究总档案
+
+第三部分：重大源码发现、Monitor RX、LI数据路径与TX接口分析
+
+==================================================
+十三、重大突破一：确认QCA6490相关LI数据路径
+
+研究中发现：
+
+POCO F5参考源码包含：
+
+CDP_ARCH_TYPE_LI
+
+LI代表Lithium架构路径。
+
+相关源码：
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/dp_arch_ops.c
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li.c
+
+drivers/staging/qca-wifi-host-cmn/dp/wifi3.0/li/dp_li_tx.c
+
+关键函数：
+
+dp_initialize_arch_ops_li()
+
+dp_tx_hw_enqueue_li()
+
+已经确认的源码关系：
+
+dp_initialize_arch_ops_li()
+|
++-- arch_ops->tx_hw_enqueue
+|   +-- dp_tx_hw_enqueue_li()
+
+研究意义：
+
+这为小米12和POCO F5之间的Common DP数据路径比较提供了重要依据。
+
+后续应重点核对小米12原厂Common DP中：
+
+是否存在相同LI架构分派
+
+LI TX入队函数的参数和结构体
+
+TX descriptor布局
+
+RAW DATA处理入口
+
+TX completion路径
+
+编译宏和固件接口
+
+重要限制：
+
+POCO F5存在该实现，不代表小米12运行时已经启用同样功能。
+
+==================================================
+十四、重大突破二：找到Monitor RX相关源码
+
+POCO F5固定Commit中已经定位到：
+
+wlan_hdd_rx_monitor.c
+
+wlan_hdd_rx_monitor.h
+
+htt_monitor_rx.c
+
+构建文件：
+
+drivers/staging/qcacld-3.0/Kbuild
+
+其中存在：
+
+CONFIG_FEATURE_MONITOR_MODE_SUPPORT
+
+并且在该配置条件下编译：
+
+wlan_hdd_rx_monitor.o
+
+HTT构建部分也能找到：
+
+htt_monitor_rx.o
+
+研究意义：
+
+Monitor RX并不是一个单独的Linux接口名称，它涉及HDD层、HTT接收路径以及底层数据路径之间的配合。
+
+需要研究的层次：
+
+无线固件
+|
+v
+HTT接收处理
+|
+v
+Monitor RX相关处理
+|
+v
+HDD层
+|
+v
+Linux Monitor接口
+
+注意：
+
+找到这些文件只能证明参考源码具有Monitor RX相关代码组织。
+
+不能单独证明：
+
+小米12当前固件支持所有Monitor功能
+
+所有802.11帧都能收到
+
+信道切换正常
+
+radiotap信息完整
+
+Monitor TX已经实现
+
+==================================================
+十五、重大突破三：区分普通STA TX与Monitor TX
+
+这是整个研究中最重要的源码边界之一。
+
+普通STA TX：
+
+正常连接Wi-Fi时，设备通过STA网络接口发送数据。
+
+Monitor RX：
+
+监听并接收无线帧。
+
+Management TX：
+
+通过管理帧接口发送管理帧。
+
+Monitor Raw TX：
+
+从Monitor接口发送指定原始802.11帧。
+
+这四种功能不是同一件事。
+
+历史小米12源码审计记录：
+
+STA普通发送入口存在。
+
+独立管理帧发送框架存在。
+
+Monitor RX相关源码对象存在。
+
+Monitor与Packet Capture网络接口没有找到普通的ndo_start_xmit发送入口。
+
+这意味着：
+
+不能因为普通STA可以发送数据，就认为Monitor接口也能发送原始帧。
+
+也不能因为管理帧接口存在，就认为任意Monitor帧都能发送。
+
+这是此前研究没有直接宣布“注入成功”的重要原因。
+
+==================================================
+十六、重大突破四：RAW DATA相关路径
+
+历史源码审计中重点查看过：
+
+dp_tx_prepare_raw()
+
+dp_tx_frm_raw
+
+以及相关RAW DATA处理路径。
+
+研究结论：
+
+这些路径属于受限的数据帧处理和发送逻辑。
+
+不能仅凭函数名中的RAW就认为它支持任意原始802.11帧。
+
+需要继续区分：
+
+普通以太网MSDU封装。
+
+驱动内部RAW DATA处理。
+
+管理帧发送。
+
+Monitor接口发送。
+
+固件实际接受的帧类型。
+
+目前没有足够证据证明小米12的LI路径已经具备完整Monitor任意原始帧TX能力。
+
+==================================================
+十七、重大突破五：管理帧发送接口
+
+历史审计中找到过以下服务接口名称：
+
+wmi_service_mgmt_tx_wmi
+
+wmi_service_mgmt_tx_htt
+
+研究重点：
+
+WMI管理帧发送能力。
+
+HTT管理帧发送能力。
+
+服务位选择和回退逻辑。
+
+驱动与固件能力协商。
+
+不同QCACLD版本之间的函数签名差异。
+
+需要注意：
+
+管理帧TX是独立的功能路径。
+
+即使管理帧发送成功，也不能直接证明Monitor任意原始帧发送成功。
+
+还必须检查：
+
+当前固件服务位
+
+驱动选择的发送通道
+
+设备支持的帧类型
+
+TX completion状态
+
+接收端或测试环境的独立验证结果
+
+==================================================
+十八、重大突破六：BE相关Monitor名称容易造成误判
+
+历史审计中还检查过：
+
+dp_tx_mon_2.0.c
+
+该文件与BE相关TX状态监测路径有关。
+
+不能因为文件名中出现mon，就直接认定它是Monitor模式的原始帧发送实现。
+
+必须结合：
+
+函数调用关系
+
+结构体类型
+
+TX descriptor
+
+架构分派
+
+编译宏
+
+上下游调用者
+
+来确认实际功能。
+
+==================================================
+十九、小米12与POCO F5的源码比较原则
+
+共同研究点：
+
+Qualcomm平台。
+
+QCA6490无线芯片研究对象。
+
+QCACLD-3.0驱动家族。
+
+Common DP数据路径。
+
+LI架构路径。
+
+差异：
+
+小米12：
+SM8450
+cupid
+Linux 5.10.43
+
+POCO F5：
+SM7475-AB
+marble
+Linux 5.10系列
+
+不能假设：
+
+固件相同
+
+驱动Commit相同
+
+WMI服务位相同
+
+HTT接口相同
+
+KMI相同
+
+设备树相同
+
+模块符号CRC相同
+
+正确做法：
+
+先以小米12原厂源码作为主线。
+
+POCO F5源码只用于对照：
+
+Monitor RX实现
+
+LI架构分派
+
+相关结构体
+
+编译条件
+
+函数接口
+
+数据路径设计
+
+不能直接把整个POCO F5无线驱动覆盖到小米12源码中。
+
+==================================================
+二十、截至目前的核心研究判断
+
+已经确认：
+
+[已实测/历史设备审计] 小米12内置QCA6490及原厂驱动模块。
+
+[源码已确认] QCACLD-3.0存在Monitor RX相关实现。
+
+[源码已确认] Common DP存在LI架构普通TX入队实现。
+
+[源码已确认] 存在管理帧TX相关框架。
+
+[历史审计] 小米12的Monitor/Packet Capture接口未发现普通ndo_start_xmit入口。
+
+[待验证] 小米12当前固件是否完整支持Monitor Raw TX。
+
+[待验证] LI架构下是否存在未被此前审计覆盖的Monitor专用TX通道。
+
+[未成功证明] 小米12内置QCA6490已经稳定实现任意原始802.11帧注入。
+
+最重要结论：
+
+咱们已经把无线驱动的几个关键功能层分开，并找到了值得继续追踪的LI数据路径和Monitor RX源码。
+
+下一步不应盲目修改驱动，而应先补齐小米12原厂源码中Monitor TX的完整调用关系和固件能力证据。
+
+第三部分结束。

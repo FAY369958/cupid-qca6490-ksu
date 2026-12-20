@@ -1,0 +1,7 @@
+/audit/
+/dist/
+*.ko
+*.zip
+__pycache__/
+*.pyc
+.github-auth.log

@@ -1,0 +1,6 @@
+id=cupid_qca6490_ksu
+name=Xiaomi 12 cupid QCA6490 Research
+version=v0.1.0-research
+versionCode=1
+author=FAY369958
+description=小米12内置QCA6490驱动研究模板。仅在设备、系统、内核、原厂模块和符号CRC匹配时打包；不代表Monitor Raw TX已经实现。

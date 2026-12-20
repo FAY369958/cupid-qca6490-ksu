@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "device": {
+    "codename": "cupid",
+    "model": "2201123C",
+    "soc": "SM8450",
+    "wlan_chip": "QCA6490",
+    "stock_module_path": "/vendor_dlkm/lib/modules/qca_cld3_qca6490.ko"
+  },
+  "current_device": {
+    "system_version": null,
+    "kernel_release": null,
+    "firmware_version": null,
+    "stock_module_sha256": null,
+    "stock_module_vermagic": null,
+    "status": "audit_required"
+  },
+  "historical_baseline": {
+    "system_version": "V13.0.28.0.SLCCNXM",
+    "kernel_version": "5.10.43-android12-9-gb8e472053352-ab8059253",
+    "stock_module_sha256": "4a402e53bd749e4f5202fa9251ca4749495e627915febff027a3282d058a30e4",
+    "stock_module_vermagic": "5.10.43-gki-g4a81d5d6446c"
+  },
+  "kernel": {
+    "repository": "https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git",
+    "branch": "zeus-s-oss",
+    "commit": "7d10d738b2c4299f3b8549c61a01ece39f19c788",
+    "verified_against_current_device": false
+  },
+  "qcacld": {
+    "repository": null,
+    "short_commit": "ac312f8b",
+    "commit": null
+  },
+  "common_dp": {
+    "repository": null,
+    "short_commit": "5ae9b522",
+    "commit": null
+  },
+  "fw_api": {
+    "repository": null,
+    "commit": null
+  },
+  "reference_poco_f5": {
+    "repository": "https://github.com/Pzqqt/android_kernel_xiaomi_marble.git",
+    "commit": "55417003ac8b26c09738da5585035a4a72f0e785",
+    "usage": "source_comparison_only"
+  }
+}
