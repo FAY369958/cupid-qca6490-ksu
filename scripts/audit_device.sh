@@ -55,7 +55,7 @@ collect_properties() {
 }
 
 collect_wlan_versions() {
-    for path in /sys/kernel/wifi/wlan/driver_version /sys/kernel/wifi/wlan/fw/*/version; do
+    for path in /sys/kernel/qca6490/wlan/driver_version /sys/kernel/qca6490/wlan/fw/*/version; do
         if [ -r "$path" ]; then
             printf '%s=' "$path"
             cat "$path"
@@ -69,8 +69,12 @@ capture loaded-modules.txt cat /proc/modules
 capture module-files.txt ls -la /vendor_dlkm/lib/modules
 capture modules.dep cat /vendor_dlkm/lib/modules/modules.dep
 capture modules.load cat /vendor_dlkm/lib/modules/modules.load
-capture iw-dev.txt iw dev
-capture iw-phy.txt iw phy
+IW="iw"
+if ! command -v "$IW" >/dev/null 2>&1 && [ -x /data/data/com.termux/files/usr/bin/iw ]; then
+    IW="/data/data/com.termux/files/usr/bin/iw"
+fi
+capture iw-dev.txt "$IW" dev
+capture iw-phy.txt "$IW" phy
 capture wlan-sysfs.txt sh -c 'ls -la /sys/class/ieee80211; ls -la /sys/class/net'
 capture wlan-version.txt collect_wlan_versions
 capture dmesg.txt dmesg
