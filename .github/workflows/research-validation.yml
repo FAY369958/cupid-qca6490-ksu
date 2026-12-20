@@ -15,6 +15,8 @@ jobs:
         run: |
           bash -n scripts/package_ksu.sh
           sh -n scripts/audit_device.sh scripts/test_monitor_rx.sh ksu/customize.sh ksu/post-fs-data.sh
+      - name: Validate Python syntax
+        run: python3 -m py_compile scripts/test_raw_tx.py
       - name: Validate source manifest
         run: python3 scripts/check_sources.py
       - name: Check whitespace errors
