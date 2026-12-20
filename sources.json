@@ -13,7 +13,7 @@
     "firmware_version": null,
     "stock_module_sha256": null,
     "stock_module_vermagic": null,
-    "status": "audit_required"
+    "status": "phone_audit_pending"
   },
   "historical_baseline": {
     "system_version": "V13.0.28.0.SLCCNXM",
@@ -25,25 +25,52 @@
     "repository": "https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git",
     "branch": "zeus-s-oss",
     "commit": "7d10d738b2c4299f3b8549c61a01ece39f19c788",
+    "remote_commit_verified": true,
+    "branch_head_matches": true,
+    "commit_date": "2021-12-28T10:11:53Z",
+    "qualcomm_release_tag": "LA.VENDOR.1.0.r1-09100-r1.0.r1_000011.0",
+    "qualcomm_wlan_sources_present": false,
+    "tree_truncated": false,
     "verified_against_current_device": false
   },
   "qcacld": {
     "repository": null,
     "short_commit": "ac312f8b",
-    "commit": null
+    "commit": null,
+    "candidate_repository": "https://git.codelinaro.org/clo/la/platform/vendor/qcom-opensource/wlan/qcacld-3.0.git",
+    "candidate_project_verified": true,
+    "candidate_short_commit_found": false,
+    "candidate_release_tag_found": false,
+    "recovery_status": "unresolved"
   },
   "common_dp": {
     "repository": null,
     "short_commit": "5ae9b522",
-    "commit": null
+    "commit": null,
+    "candidate_repository": "https://git.codelinaro.org/clo/la/platform/vendor/qcom-opensource/wlan/qca-wifi-host-cmn.git",
+    "candidate_project_verified": true,
+    "candidate_short_commit_found": false,
+    "candidate_release_tag_found": false,
+    "recovery_status": "unresolved"
   },
   "fw_api": {
     "repository": null,
-    "commit": null
+    "commit": null,
+    "candidate_repository": "https://git.codelinaro.org/clo/la/platform/vendor/qcom-opensource/wlan/fw-api.git",
+    "candidate_release_tag_found": false,
+    "recovery_status": "unresolved"
   },
   "reference_poco_f5": {
     "repository": "https://github.com/Pzqqt/android_kernel_xiaomi_marble.git",
     "commit": "55417003ac8b26c09738da5585035a4a72f0e785",
-    "usage": "source_comparison_only"
+    "remote_commit_verified": true,
+    "usage": "source_comparison_only",
+    "verified_blobs": {
+      "dp_arch_ops.c": "c229fe1b17ed9e91259ea0569cbce0e9041738b0",
+      "dp_li.c": "8aecaf7eb152f9426782152a21f3074417fa76a1",
+      "cdp_txrx_cmn_reg.h": "0386e30f0d87420b320e7dd5e5f16fdaf5a5a05a",
+      "qcacld_Kbuild": "9fbd8b0fa2cc80443a4dafd37cfcec596c26c1c9",
+      "wlan_hdd_rx_monitor.h": "d3b96d8177bf25687029c59e8901eff977167af1"
+    }
   }
 }
