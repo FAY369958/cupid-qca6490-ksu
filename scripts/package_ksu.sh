@@ -34,10 +34,11 @@ STOCK_VERMAGIC="$(field stock_module_vermagic)"
 FIRMWARE_VERSION="$(field firmware_version)"
 VERMAGIC="$(modinfo -F vermagic "$PATCHED_KO")"
 MODULE_RELEASE="${VERMAGIC%% *}"
+STOCK_MODULE_RELEASE="${STOCK_VERMAGIC%% *}"
 PATCHED_SHA256="$(sha256sum "$PATCHED_KO" | awk '{print $1}')"
 
-[[ "$MODULE_RELEASE" == "$KERNEL_RELEASE" ]] || {
-    echo "模块 vermagic 内核 release 不匹配：$MODULE_RELEASE != $KERNEL_RELEASE" >&2
+[[ "$MODULE_RELEASE" == "$STOCK_MODULE_RELEASE" ]] || {
+    echo "模块 vermagic release 与原厂模块不匹配：$MODULE_RELEASE != $STOCK_MODULE_RELEASE" >&2
     exit 1
 }
 

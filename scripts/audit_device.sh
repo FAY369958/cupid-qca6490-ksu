@@ -54,6 +54,15 @@ collect_properties() {
     done
 }
 
+collect_wlan_versions() {
+    for path in /sys/kernel/wifi/wlan/driver_version /sys/kernel/wifi/wlan/fw/*/version; do
+        if [ -r "$path" ]; then
+            printf '%s=' "$path"
+            cat "$path"
+        fi
+    done
+}
+
 capture runtime.txt sh -c 'uname -a; uname -r; cat /proc/version'
 capture properties.txt collect_properties
 capture loaded-modules.txt cat /proc/modules
@@ -63,6 +72,7 @@ capture modules.load cat /vendor_dlkm/lib/modules/modules.load
 capture iw-dev.txt iw dev
 capture iw-phy.txt iw phy
 capture wlan-sysfs.txt sh -c 'ls -la /sys/class/ieee80211; ls -la /sys/class/net'
+capture wlan-version.txt collect_wlan_versions
 capture dmesg.txt dmesg
 capture pstore-files.txt ls -la /sys/fs/pstore
 

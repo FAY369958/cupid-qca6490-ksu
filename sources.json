@@ -8,12 +8,12 @@
     "stock_module_path": "/vendor_dlkm/lib/modules/qca_cld3_qca6490.ko"
   },
   "current_device": {
-    "system_version": null,
-    "kernel_release": null,
+    "system_version": "V13.0.28.0.SLCCNXM",
+    "kernel_release": "5.10.43-android12-9-gb8e472053352-ab8059253",
     "firmware_version": null,
-    "stock_module_sha256": null,
-    "stock_module_vermagic": null,
-    "status": "phone_audit_pending"
+    "stock_module_sha256": "4a402e53bd749e4f5202fa9251ca4749495e627915febff027a3282d058a30e4",
+    "stock_module_vermagic": "5.10.43-gki-g4a81d5d6446c",
+    "status": "audited_firmware_pending"
   },
   "historical_baseline": {
     "system_version": "V13.0.28.0.SLCCNXM",
