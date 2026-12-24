@@ -42,9 +42,9 @@ jobs:
 
       - name: Build base cupid kernel (for exact Module.symvers & ABI)
         run: |
-          cd ref-kernel
-          export GITHUB_WORKSPACE="$PWD"
-          bash .github/scripts/05-build-xiaomi-12-cupid-kernel.sh
+          export GITHUB_WORKSPACE="$PWD/ref-kernel"
+          cd ref-kernel/src
+          bash "$GITHUB_WORKSPACE/.github/scripts/05-build-xiaomi-12-cupid-kernel.sh" 
 
       - name: Verify CONFIG_SHADOW_CALL_STACK=y in target kernel
         run: |
