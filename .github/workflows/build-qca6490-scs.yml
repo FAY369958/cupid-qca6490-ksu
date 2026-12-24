@@ -92,15 +92,22 @@ jobs:
           # Package KSU ZIP (keeps safe post-fs-data guard against blind bootloop)
           cp ksu-repo/ksu/module.prop ksu-repo/ksu/customize.sh ksu-repo/ksu/post-fs-data.sh pkg/
           cp out-ko/qca_cld3_qca6490.ko pkg/
-          cat <<INFO > pkg/build-info.prop
-          system.version=V13.0.28.0.SLCCNXM
-          kernel.release=5.10.43-android12-9-g061410a787bb-dirty
-          firmware.version=2.0.0.2.51.0
-          stock.sha256=4a402e53bd749e4f5202fa9251ca4749495e627915febff027a3282d058a30e4
-          stock.vermagic=5.10.43-gki-g4a81d5d6446c
-          patched.sha256=$PATCHED_SHA
-          module.vermagic=$VERMAGIC
-          INFO
+          printf '%s\n' \
+            "system.version=V13.0.28.0.SLCCNXM" \
+            "kernel.release=5.10.43-android12-9-g061410a787bb-dirty" \
+            "firmware.version=2.0.0.2.51.0" \
+            "stock.sha256=4a402e53bd749e4f5202fa9251ca4749495e627915febff027a3282d058a30e4" \
+            "stock.vermagic=5.10.43-gki-g4a81d5d6446c" \
+            "patched.sha256=$PATCHED_SHA" \
+            "module.vermagic=$VERMAGIC" > pkg/build-info.prop
+          printf '%s\n' \
+            '#!/system/bin/sh' \
+            'case "$1" in' \
+            '  on)  svc wifi disable; ip link set wlan0 down; echo 4 > /sys/module/qca6490/parameters/con_mode; ip link set wlan0 up ;;' \
+            '  off) ip link set wlan0 down; echo 0 > /sys/module/qca6490/parameters/con_mode; ip link set wlan0 up; svc wifi enable ;;' \
+            '  *)   echo "Usage: sh mon.sh on|off" ;;' \
+            'esac' > pkg/mon.sh
+          chmod 755 pkg/mon.sh
           (cd pkg && zip -r9 ../out-ko/cupid-qca6490-ksu-scs-fixed.zip .)
           echo "SCS_ABI_GATE_AND_ZIP=PASS"
 
