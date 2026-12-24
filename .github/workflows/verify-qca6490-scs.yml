@@ -1,0 +1,61 @@
+name: Build & Verify QCA6490 KO (SCS Fix)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref_kernel_repo:
+        description: "参考内核仓库（只读，不修改不提交）"
+        default: "FAY369958/cupid-droidspaces-kernel-clean"
+        required: true
+      ref_kernel_branch:
+        description: "参考内核分支"
+        default: "main"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-guide:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout cupid-qca6490-ksu
+        uses: actions/checkout@v4
+        with:
+          path: ksu-repo
+
+      - name: Checkout reference kernel repo (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.ref_kernel_repo }}
+          ref: ${{ inputs.ref_kernel_branch }}
+          path: ref-kernel
+          fetch-depth: 1
+
+      - name: Inspect ABI & SCS flags in reference kernel
+        run: |
+          echo "=== 查找参考内核配置 ==="
+          find ref-kernel -maxdepth 4 \( -name "*defconfig*" -o -name "*cupid*config*" -o -name ".config" \) | head -n 30
+          echo "=== 关键 ABI 配置（必须与原厂一致）==="
+          grep -rnE "CONFIG_(SHADOW_CALL_STACK|CFI_CLANG|KASAN_HW_TAGS|LTO_CLANG_FULL|LTO_CLANG_THIN|MODVERSIONS|SYSVIPC)=" ref-kernel/arch/arm64/configs/ ref-kernel/.config 2>/dev/null || echo "WARN: 未在默认路径找到，请手动检查上面列出的文件"
+
+      - name: Verify compiled KO contains SCS (x18) instructions
+        if: always()
+        run: |
+          KO="$(find ksu-repo -name 'qca_cld3_qca6490.ko' -o -name 'qca6490.ko' | head -n 1)"
+          if [ -z "$KO" ]; then
+            echo "INFO: 当前未在 ksu-repo 中找到新编 .ko；重编完成后会在这里自动校验 SCS。"
+            exit 0
+          fi
+          echo "检查目标: $KO"
+          EXIT_HEX="$(readelf -SW "$KO" | awk '/\.exit\.text/{print $6}')"
+          EXIT_OFF="$(readelf -SW "$KO" | awk '/\.exit\.text/{print $5}')"
+          echo ".exit.text size=0x$EXIT_HEX offset=0x$EXIT_OFF"
+          BYTES="$(dd if="$KO" bs=1 skip=$((0x$EXIT_OFF)) count=$((0x$EXIT_HEX)) 2>/dev/null | od -An -tx4 | tr -d ' \n')"
+          echo ".exit.text bytes: $BYTES"
+          if echo "$BYTES" | grep -q "f800865e" && echo "$BYTES" | grep -q "f85f8e5e"; then
+            echo "OK: 已包含 SCS (str/ldr x30, [x18])，与原厂 ABI 一致"
+          else
+            echo "FAIL: 缺少 SCS 指令 (f800865e / f85f8e5e)，禁止刷入手机！"
+            exit 1
+          fi
