@@ -40,39 +40,48 @@ jobs:
           export GITHUB_WORKSPACE="$PWD/ref-kernel"
           bash ref-kernel/.github/scripts/04-apply-droidspaces-5-10-kabi-patches-and-config.sh
 
-      - name: Build base cupid kernel (for exact Module.symvers & ABI)
+      - name: Apply Monitor Mgmt TX patch BEFORE building qca6490.ko
+        run: |
+          TARGET="ref-kernel/src/vendor/qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c"
+          test -f "$TARGET" || { echo "FAIL: $TARGET not found" >&2; exit 1; }
+          python3 ksu-repo/scripts/apply_mon_tx_patch.py "$TARGET"
+
+      - name: Build cupid kernel & patched qca6490.ko in-tree
         run: |
           export GITHUB_WORKSPACE="$PWD/ref-kernel"
           cd ref-kernel/src
-          bash "$GITHUB_WORKSPACE/.github/scripts/05-build-xiaomi-12-cupid-kernel.sh" 
+          bash "$GITHUB_WORKSPACE/.github/scripts/05-build-xiaomi-12-cupid-kernel.sh"
 
-      - name: Verify CONFIG_SHADOW_CALL_STACK=y in target kernel
+      - name: Hard-gate verify SCS (x18), CFI, KASAN & export KO
         run: |
           CFG="ref-kernel/src/out/msm-kernel-cupid/gki_kernel/common/.config"
-          grep -qx "CONFIG_SHADOW_CALL_STACK=y" "$CFG" || {
-            echo "FAIL: Target kernel missing CONFIG_SHADOW_CALL_STACK=y" >&2
+          for key in CONFIG_SHADOW_CALL_STACK CONFIG_LTO_CLANG_THIN CONFIG_CFI_CLANG CONFIG_KASAN_HW_TAGS CONFIG_MODVERSIONS; do
+            grep -qx "${key}=y" "$CFG" || { echo "FAIL: missing ${key}=y" >&2; exit 1; }
+          done
+          mkdir -p out-ko
+          KO="$(find ref-kernel/src/out -type f \( -name 'qca6490.ko' -o -name 'qca_cld3_qca6490.ko' \) | head -n 1)"
+          test -s "$KO" || { echo "FAIL: compiled qca6490.ko not found" >&2; exit 1; }
+          echo "FOUND_KO=$KO"
+          cp "$KO" out-ko/qca_cld3_qca6490.ko
+          EXIT_HEX="$(readelf -SW out-ko/qca_cld3_qca6490.ko | awk '/\.exit\.text/{print $6}')"
+          EXIT_OFF="$(readelf -SW out-ko/qca_cld3_qca6490.ko | awk '/\.exit\.text/{print $5}')"
+          BYTES="$(dd if=out-ko/qca_cld3_qca6490.ko bs=1 skip=$((0x$EXIT_OFF)) count=$((0x$EXIT_HEX)) 2>/dev/null | od -An -tx4 | tr -d ' \n')"
+          {
+            echo "source_ko=$KO"
+            sha256sum out-ko/qca_cld3_qca6490.ko
+            echo "exit_text_size=0x$EXIT_HEX"
+            echo "exit_text_bytes=$BYTES"
+            readelf -p .modinfo out-ko/qca_cld3_qca6490.ko | grep -E "vermagic=|name=|depends=|scmversion=" || true
+            readelf -sW out-ko/qca_cld3_qca6490.ko | grep -E " (hdd_mon_hard_start_xmit|__cfi_slowpath|kasan_flag_enabled)$" || true
+          } | tee out-ko/build-report.txt
+          echo "$BYTES" | grep -q "f800865e" && echo "$BYTES" | grep -q "f85f8e5e" || {
+            echo "FAIL: missing SCS instructions (f800865e / f85f8e5e)!" >&2
             exit 1
           }
-          grep -E "^CONFIG_(SHADOW_CALL_STACK|CFI_CLANG|KASAN_HW_TAGS|LTO_CLANG_THIN|LTO_CLANG_FULL|MODVERSIONS)=" "$CFG"
+          echo "SCS_ABI_GATE=PASS"
 
-      - name: Fetch pinned QCA6490 driver repos & apply Monitor Mgmt TX patch
-        run: |
-          W="ref-kernel/src/kernel_platform/vendor/qcom/opensource/wlan"
-          mkdir -p "$W"
-          for item in \
-            "qcacld-3.0 https://github.com/xiaomi-sm8450-kernel/android_vendor_qcom_opensource_wlan_qcacld-3.0.git ac312f8b6d10072e794b1e999b157ecc5af2b14d" \
-            "qca-wifi-host-cmn https://github.com/xiaomi-sm8450-kernel/android_vendor_qcom_opensource_wlan_qca-wifi-host-cmn.git 5ae9b5222bf885c01ae2abf6f75a2bfb263b0255" \
-            "fw-api https://git.codelinaro.org/clo/la/platform/vendor/qcom-opensource/wlan/fw-api.git 35a085ee7212a942a5b3630383f2e8fdc008d2cc"; do
-            set -- $item
-            mkdir -p "$W/$1"
-            git -C "$W/$1" init
-            git -C "$W/$1" remote add origin "$2"
-            git -C "$W/$1" fetch --depth 1 origin "$3"
-            git -C "$W/$1" checkout FETCH_HEAD
-          done
-          python3 ksu-repo/scripts/apply_mon_tx_patch.py "$W/qcacld-3.0/core/hdd/src/wlan_hdd_main.c"
-
-      - name: Verify SCS & save report
-        run: |
-          echo "NOTE: Kernel & WLAN trees prepared with CONFIG_SHADOW_CALL_STACK=y verified."
-          echo "Next step: wire module Kbuild target against ref-kernel/src/out/msm-kernel-cupid/gki_kernel/common"
+      - name: Upload verified qca_cld3_qca6490.ko artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cupid-qca6490-scs-fixed-ko
+          path: out-ko/
