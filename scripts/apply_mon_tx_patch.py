@@ -136,10 +136,8 @@ print("OK: patched wlan_hdd_main.c with diagnostic mon_tx logging")
 src = path.read_text()
 mon_open_marker = "mon_tx: carrier_on"
 if mon_open_marker not in src:
-    old_open = """\t\thdd_mon_turn_off_ps_and_wow(hdd_ctx);
-\t\tset_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);"""
-    new_open = """\t\thdd_mon_turn_off_ps_and_wow(hdd_ctx);
-\t\tset_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
+    old_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");"""
+    new_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");
 \t\tnetif_carrier_on(dev);
 \t\tnetif_tx_start_all_queues(dev);
 \t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
