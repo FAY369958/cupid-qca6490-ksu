@@ -64,8 +64,8 @@ jobs:
           test -s "$KO" || { echo "FAIL: compiled qca6490.ko not found" >&2; exit 1; }
           cp "$KO" out-ko/qca_cld3_qca6490.ko
 
-          EXIT_HEX="$(readelf -SW out-ko/qca_cld3_qca6490.ko | awk '/\.exit\.text/{print $6}')"
-          EXIT_OFF="$(readelf -SW out-ko/qca_cld3_qca6490.ko | awk '/\.exit\.text/{print $5}')"
+          EXIT_HEX="$(readelf -SW out-ko/qca_cld3_qca6490.ko | awk '$2==".exit.text"{print $6; exit}')"
+          EXIT_OFF="$(readelf -SW out-ko/qca_cld3_qca6490.ko | awk '$2==".exit.text"{print $5; exit}')"
           BYTES="$(dd if=out-ko/qca_cld3_qca6490.ko bs=1 skip=$((0x$EXIT_OFF)) count=$((0x$EXIT_HEX)) 2>/dev/null | od -An -tx4 | tr -d ' \n')"
           PATCHED_SHA="$(sha256sum out-ko/qca_cld3_qca6490.ko | awk '{print $1}')"
           VERMAGIC="$(readelf -p .modinfo out-ko/qca_cld3_qca6490.ko | sed -n 's/.*vermagic=//p' | head -n 1)"
@@ -84,7 +84,7 @@ jobs:
             echo "FAIL: missing SCS instructions (f800865e / f85f8e5e)!" >&2
             exit 1
           }
-          readelf -sW out-ko/qca_cld3_qca6490.ko | grep -q " hdd_mon_hard_start_xmit$" || {
+          readelf -sW out-ko/qca_cld3_qca6490.ko | grep -q "hdd_mon_hard_start_xmit" || {
             echo "FAIL: hdd_mon_hard_start_xmit symbol missing!" >&2
             exit 1
           }
