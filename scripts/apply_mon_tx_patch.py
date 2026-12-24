@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add __hdd_mon_hard_start_xmit -> wma_tx_packet() to qcacld-3.0 (ac312f8b)."""
+"""Add __hdd_mon_hard_start_xmit -> wma_tx_packet() with diagnostic logs to qcacld-3.0 (ac312f8b)."""
 import pathlib, sys
 
 path = pathlib.Path(sys.argv[1])
@@ -28,12 +28,20 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 \tQDF_STATUS status;
 
 \tif (!skb || !adapter) {
+\t\thdd_err_rl("%s: drop: null skb=%pK adapter=%pK", __func__, skb, adapter);
 \t\tif (skb)
 \t\t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
 
+\tif (skb_linearize(skb)) {
+\t\thdd_err_rl("%s: drop: skb_linearize failed len=%u", __func__, skb->len);
+\t\tkfree_skb(skb);
+\t\treturn NETDEV_TX_OK;
+\t}
+
 \tif (skb->len < 24) {
+\t\thdd_err_rl("%s: drop: skb->len=%u < 24", __func__, skb->len);
 \t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
@@ -42,6 +50,8 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 \tif (skb->len >= 8 && skb->data[0] == 0 && skb->data[1] == 0) {
 \t\trtap_len = skb->data[2] | (skb->data[3] << 8);
 \t\tif (rtap_len >= skb->len) {
+\t\t\thdd_err_rl("%s: drop: rtap_len=%u >= skb->len=%u",
+\t\t\t\t   __func__, rtap_len, skb->len);
 \t\t\tkfree_skb(skb);
 \t\t\treturn NETDEV_TX_OK;
 \t\t}
@@ -50,18 +60,24 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 \tframe_ptr = skb->data + rtap_len;
 \tfrm_len = (uint16_t)(skb->len - rtap_len);
 \tif (frm_len < 24 || frm_len > 2352) {
+\t\thdd_err_rl("%s: drop: bad frm_len=%u (rtap=%u skb=%u)",
+\t\t\t   __func__, frm_len, rtap_len, skb->len);
 \t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
 
 \twma_ctx = __cds_get_context(QDF_MODULE_ID_WMA, __func__);
 \tif (!wma_ctx) {
+\t\thdd_err_rl("%s: drop: wma_ctx is NULL (vdev=%u mode=%d)",
+\t\t\t   __func__, adapter->vdev_id, adapter->device_mode);
 \t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
 
 \tstatus = cds_packet_alloc(frm_len, (void **)&buf, &pkt);
 \tif (!QDF_IS_STATUS_SUCCESS(status) || !buf || !pkt) {
+\t\thdd_err_rl("%s: drop: cds_packet_alloc failed status=%d len=%u",
+\t\t\t   __func__, status, frm_len);
 \t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
@@ -74,10 +90,9 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 \t\t\t       0, NULL, NULL, NULL, NULL,
 \t\t\t       0, adapter->vdev_id, false, 0,
 \t\t\t       0, 0);
-\tif (!QDF_IS_STATUS_SUCCESS(status)) {
-\t\thdd_err_rl("%s: Monitor management frame Tx failed: %d",
-\t\t\t   __func__, status);
-\t}
+\thdd_err_rl("%s: mon_tx status=%d frm_len=%u rtap=%u vdev=%u mode=%d",
+\t\t   __func__, status, frm_len, rtap_len,
+\t\t   adapter->vdev_id, adapter->device_mode);
 
 \treturn NETDEV_TX_OK;
 }
@@ -109,4 +124,4 @@ if src.count(ops_anchor) != 1:
     raise SystemExit("ERROR: could not uniquely match wlan_mon_drv_ops in wlan_hdd_main.c")
 
 path.write_text(src.replace(ops_anchor, ops_replacement, 1))
-print("OK: patched wlan_hdd_main.c with hdd_mon_hard_start_xmit -> wma_tx_packet()")
+print("OK: patched wlan_hdd_main.c with diagnostic mon_tx logging")
