@@ -103,8 +103,14 @@ static netdev_tx_t hdd_mon_hard_start_xmit(struct sk_buff *skb,
 \tnetdev_tx_t ret;
 \tstruct osif_vdev_sync *vdev_sync;
 
-\tif (osif_vdev_sync_trans_start(net_dev, &vdev_sync)) {
-\t\tkfree_skb(skb);
+\tint sync_ret;
+
+\tsync_ret = osif_vdev_sync_trans_start(net_dev, &vdev_sync);
+\tif (sync_ret) {
+\t\thdd_err_rl("%s: drop: osif_vdev_sync_trans_start failed ret=%d len=%u",
+\t\t\t   __func__, sync_ret, skb ? skb->len : 0);
+\t\tif (skb)
+\t\t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
 
