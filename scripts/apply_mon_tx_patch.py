@@ -27,7 +27,7 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 \tuint8_t *frame_ptr;
 \tQDF_STATUS status;
 
-\tif (!skb || !adapter || !adapter->deflink) {
+\tif (!skb || !adapter) {
 \t\tif (skb)
 \t\t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
@@ -54,7 +54,7 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 \t\treturn NETDEV_TX_OK;
 \t}
 
-\twma_ctx = __cds_get_context(QDF_MODULE_ID_WMA);
+\twma_ctx = __cds_get_context(QDF_MODULE_ID_WMA, __func__);
 \tif (!wma_ctx) {
 \t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
