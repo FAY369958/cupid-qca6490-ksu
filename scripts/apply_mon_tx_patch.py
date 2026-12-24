@@ -94,7 +94,7 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 
 \tstatus = wma_tx_packet(wma_ctx, pkt, frm_len,
 \t\t\t       TXRX_FRM_802_11_MGMT, ANI_TXDIR_TODS,
-\t\t\t       0, NULL, NULL, NULL, NULL,
+\t\t\t       0, NULL, buf, NULL, NULL,
 \t\t\t       0, adapter->vdev_id, false, 0,
 \t\t\t       0, 0);
 \thdd_err_rl("%s: mon_tx status=%d frm_len=%u rtap=%u vdev=%u mode=%d",
