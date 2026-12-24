@@ -158,3 +158,54 @@ if mon_open_marker not in src:
         raise SystemExit("ERROR: could not uniquely match __hdd_mon_open anchor in wlan_hdd_main.c")
     path.write_text(src.replace(old_open, new_open, 1))
     print("OK: patched __hdd_mon_open with netif_carrier_on + netif_tx_start_all_queues")
+
+# Patch wma_data.c: avoid NULL peer crash/assertion and send peerless monitor frames via wma_mgmt_unified_cmd_send()
+wma_data = path.parents[2] / "wma/src/wma_data.c"
+if not wma_data.exists():
+    raise SystemExit(f"ERROR: wma_data.c not found at {wma_data}")
+
+wma_src = wma_data.read_text()
+if "wma_mgmt_unified_cmd_send(" not in wma_src:
+    proto_anchor = "QDF_STATUS wma_tx_packet("
+    proto_insert = (
+        "extern QDF_STATUS wma_mgmt_unified_cmd_send(struct wlan_objmgr_vdev *vdev,\n"
+        "\t\t\t\t\t    qdf_nbuf_t buf, uint32_t desc_id,\n"
+        "\t\t\t\t\t    void *mgmt_tx_params);\n\n"
+        + proto_anchor
+    )
+    if wma_src.count(proto_anchor) != 1:
+        raise SystemExit("ERROR: could not uniquely match wma_tx_packet definition in wma_data.c")
+    wma_src = wma_src.replace(proto_anchor, proto_insert, 1)
+
+    tx_anchor = (
+        "\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer, wma_handle->mac_context,\n"
+        "\t\t\t\t\t      (qdf_nbuf_t)tx_frame, NULL,\n"
+        "\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
+        "\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
+        "\t\t\t\t\t      &mgmt_param);\n\n"
+        "\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);"
+    )
+    tx_replace = (
+        "\tif (!peer && iface && iface->vdev) {\n"
+        "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
+        "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
+        "\t\tstatus = wma_mgmt_unified_cmd_send(iface->vdev,\n"
+        "\t\t\t\t\t\t   (qdf_nbuf_t)tx_frame,\n"
+        "\t\t\t\t\t\t   0, &mgmt_param);\n"
+        "\t} else {\n"
+        "\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
+        "\t\t\t\t\t\t      wma_handle->mac_context,\n"
+        "\t\t\t\t\t\t      (qdf_nbuf_t)tx_frame,\n"
+        "\t\t\t\t\t\t      NULL,\n"
+        "\t\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
+        "\t\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
+        "\t\t\t\t\t\t      &mgmt_param);\n"
+        "\t\tif (peer)\n"
+        "\t\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
+        "\t}"
+    )
+    if wma_src.count(tx_anchor) != 1:
+        raise SystemExit("ERROR: could not uniquely match wlan_mgmt_txrx_mgmt_frame_tx in wma_data.c")
+    wma_src = wma_src.replace(tx_anchor, tx_replace, 1)
+    wma_data.write_text(wma_src)
+    print("OK: patched wma_data.c (NULL peer guard + wma_mgmt_unified_cmd_send fallback)")
