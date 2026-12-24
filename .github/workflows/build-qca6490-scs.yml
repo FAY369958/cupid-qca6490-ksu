@@ -1,0 +1,78 @@
+name: Build QCA6490 KO (SCS Fixed + Monitor Mgmt TX)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout cupid-qca6490-ksu
+        uses: actions/checkout@v4
+        with:
+          path: ksu-repo
+
+      - name: Checkout cupid-droidspaces-kernel-clean (read-only)
+        uses: actions/checkout@v4
+        with:
+          repository: FAY369958/cupid-droidspaces-kernel-clean
+          ref: main
+          path: ref-kernel
+          fetch-depth: 1
+
+      - name: Install host dependencies & repo launcher
+        run: |
+          export GITHUB_WORKSPACE="$PWD/ref-kernel"
+          bash ref-kernel/.github/scripts/01-install-host-dependencies.sh
+          bash ref-kernel/.github/scripts/02-install-repo-launcher.sh
+
+      - name: Sync pinned Xiaomi SM8450 kernel (061410a787bb)
+        run: |
+          export GITHUB_WORKSPACE="$PWD/ref-kernel"
+          bash ref-kernel/.github/scripts/03-sync-xiaomi-sm8450-kernel-source.sh
+
+      - name: Apply Droidspaces KABI patches & config (read-only ref)
+        run: |
+          export GITHUB_WORKSPACE="$PWD/ref-kernel"
+          bash ref-kernel/.github/scripts/04-apply-droidspaces-5-10-kabi-patches-and-config.sh
+
+      - name: Build base cupid kernel (for exact Module.symvers & ABI)
+        run: |
+          cd ref-kernel
+          export GITHUB_WORKSPACE="$PWD"
+          bash .github/scripts/05-build-xiaomi-12-cupid-kernel.sh
+
+      - name: Verify CONFIG_SHADOW_CALL_STACK=y in target kernel
+        run: |
+          CFG="ref-kernel/src/out/msm-kernel-cupid/gki_kernel/common/.config"
+          grep -qx "CONFIG_SHADOW_CALL_STACK=y" "$CFG" || {
+            echo "FAIL: Target kernel missing CONFIG_SHADOW_CALL_STACK=y" >&2
+            exit 1
+          }
+          grep -E "^CONFIG_(SHADOW_CALL_STACK|CFI_CLANG|KASAN_HW_TAGS|LTO_CLANG_THIN|LTO_CLANG_FULL|MODVERSIONS)=" "$CFG"
+
+      - name: Fetch pinned QCA6490 driver repos & apply Monitor Mgmt TX patch
+        run: |
+          W="ref-kernel/src/kernel_platform/vendor/qcom/opensource/wlan"
+          mkdir -p "$W"
+          for item in \
+            "qcacld-3.0 https://github.com/xiaomi-sm8450-kernel/android_vendor_qcom_opensource_wlan_qcacld-3.0.git ac312f8b6d10072e794b1e999b157ecc5af2b14d" \
+            "qca-wifi-host-cmn https://github.com/xiaomi-sm8450-kernel/android_vendor_qcom_opensource_wlan_qca-wifi-host-cmn.git 5ae9b5222bf885c01ae2abf6f75a2bfb263b0255" \
+            "fw-api https://git.codelinaro.org/clo/la/platform/vendor/qcom-opensource/wlan/fw-api.git 35a085ee7212a942a5b3630383f2e8fdc008d2cc"; do
+            set -- $item
+            mkdir -p "$W/$1"
+            git -C "$W/$1" init
+            git -C "$W/$1" remote add origin "$2"
+            git -C "$W/$1" fetch --depth 1 origin "$3"
+            git -C "$W/$1" checkout FETCH_HEAD
+          done
+          python3 ksu-repo/scripts/apply_mon_tx_patch.py "$W/qcacld-3.0/core/hdd/src/wlan_hdd_main.c"
+
+      - name: Verify SCS & save report
+        run: |
+          echo "NOTE: Kernel & WLAN trees prepared with CONFIG_SHADOW_CALL_STACK=y verified."
+          echo "Next step: wire module Kbuild target against ref-kernel/src/out/msm-kernel-cupid/gki_kernel/common"
