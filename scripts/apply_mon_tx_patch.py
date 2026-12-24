@@ -131,3 +131,20 @@ if src.count(ops_anchor) != 1:
 
 path.write_text(src.replace(ops_anchor, ops_replacement, 1))
 print("OK: patched wlan_hdd_main.c with diagnostic mon_tx logging")
+
+# Ensure monitor netdev brings carrier UP and starts TX queues in __hdd_mon_open()
+src = path.read_text()
+mon_open_marker = "mon_tx: carrier_on"
+if mon_open_marker not in src:
+    old_open = """\t\thdd_mon_turn_off_ps_and_wow(hdd_ctx);
+\t\tset_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);"""
+    new_open = """\t\thdd_mon_turn_off_ps_and_wow(hdd_ctx);
+\t\tset_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
+\t\tnetif_carrier_on(dev);
+\t\tnetif_tx_start_all_queues(dev);
+\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
+\t\t\tadapter->vdev_id, adapter->device_mode);"""
+    if src.count(old_open) != 1:
+        raise SystemExit("ERROR: could not uniquely match __hdd_mon_open anchor in wlan_hdd_main.c")
+    path.write_text(src.replace(old_open, new_open, 1))
+    print("OK: patched __hdd_mon_open with netif_carrier_on + netif_tx_start_all_queues")
