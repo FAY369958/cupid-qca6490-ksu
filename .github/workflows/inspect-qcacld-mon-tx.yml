@@ -1,0 +1,38 @@
+name: Inspect QCACLD Monitor TX Signatures
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Fetch pinned qcacld-3.0 (ac312f8b)
+        run: |
+          mkdir -p qcacld
+          git -C qcacld init
+          git -C qcacld remote add origin https://github.com/xiaomi-sm8450-kernel/android_vendor_qcom_opensource_wlan_qcacld-3.0.git
+          git -C qcacld fetch --depth 1 origin ac312f8b6d10072e794b1e999b157ecc5af2b14d
+          git -C qcacld checkout FETCH_HEAD
+          echo "QCACLD_HEAD=$(git -C qcacld rev-parse HEAD)"
+
+      - name: Inspect monitor netdev ops & hdd_mon_hard_start_xmit
+        run: |
+          echo "=== 1. 搜索 hdd_mon_hard_start_xmit / mon_open ==="
+          grep -rnE "hdd_mon_hard_start_xmit|hdd_mon_open|__hdd_mon_open|wlan_hdd_mon_" qcacld/core/hdd/ | head -n 60 || true
+          echo "=== 2. 搜索 monitor net_device_ops ==="
+          grep -rnE -A 15 "mon_.*_ops|wlan_drv_ops_mon|monitor_ops" qcacld/core/hdd/src/ | head -n 80 || true
+
+      - name: Inspect wma_tx_packet & cds_packet_alloc signatures
+        run: |
+          echo "=== 3. wma_tx_packet 声明与定义 ==="
+          grep -rnE -A 8 "QDF_STATUS wma_tx_packet\(" qcacld/core/ | head -n 50 || true
+          echo "=== 4. cds_packet_alloc 声明 ==="
+          grep -rnE -A 4 "cds_packet_alloc\(" qcacld/core/cds/ | head -n 30 || true
+          echo "=== 5. Monitor 编译宏 ==="
+          grep -rnE "FEATURE_MONITOR_MODE_SUPPORT" qcacld/Kbuild qcacld/Kconfig qcacld/configs/ 2>/dev/null | head -n 30 || true
+          echo "=== 6. 是否已存在 injector 配置函数 ==="
+          grep -rnE "send_injector_frame_config_cmd|send_injector_config_cmd_tlv" qcacld/ | head -n 20 || true
