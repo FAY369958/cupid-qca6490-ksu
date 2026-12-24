@@ -46,15 +46,22 @@ ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff
 \t\treturn NETDEV_TX_OK;
 \t}
 
-\t/* Skip radiotap header if present (version 0) */
-\tif (skb->len >= 8 && skb->data[0] == 0 && skb->data[1] == 0) {
-\t\trtap_len = skb->data[2] | (skb->data[3] << 8);
-\t\tif (rtap_len >= skb->len) {
-\t\t\thdd_err_rl("%s: drop: rtap_len=%u >= skb->len=%u",
-\t\t\t\t   __func__, rtap_len, skb->len);
-\t\t\tkfree_skb(skb);
-\t\t\treturn NETDEV_TX_OK;
-\t\t}
+\t/* Ignore non-radiotap kernel traffic on monitor interface */
+\tif (skb->len < 8 || skb->data[0] != 0 || skb->data[1] != 0) {
+\t\tkfree_skb(skb);
+\t\treturn NETDEV_TX_OK;
+\t}
+\trtap_len = skb->data[2] | (skb->data[3] << 8);
+\tif (rtap_len < 8 || rtap_len >= skb->len) {
+\t\thdd_err_rl("%s: drop: bad rtap_len=%u skb->len=%u",
+\t\t\t   __func__, rtap_len, skb->len);
+\t\tkfree_skb(skb);
+\t\treturn NETDEV_TX_OK;
+\t}
+\tif (adapter->vdev_id == 0xFF) {
+\t\thdd_err_rl("%s: drop: invalid vdev_id=255", __func__);
+\t\tkfree_skb(skb);
+\t\treturn NETDEV_TX_OK;
 \t}
 
 \tframe_ptr = skb->data + rtap_len;
@@ -138,10 +145,15 @@ mon_open_marker = "mon_tx: carrier_on"
 if mon_open_marker not in src:
     old_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");"""
     new_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");
-\t\tnetif_carrier_on(dev);
-\t\tnetif_tx_start_all_queues(dev);
-\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
-\t\t\tadapter->vdev_id, adapter->device_mode);"""
+\t\tif (adapter->vdev_id != 0xFF) {
+\t\t\tnetif_carrier_on(dev);
+\t\t\tnetif_tx_start_all_queues(dev);
+\t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
+\t\t\t\tadapter->vdev_id, adapter->device_mode);
+\t\t} else {
+\t\t\thdd_err("mon_tx: skip carrier_on (vdev=255 mode=%d)",
+\t\t\t\tadapter->device_mode);
+\t\t}"""
     if src.count(old_open) != 1:
         raise SystemExit("ERROR: could not uniquely match __hdd_mon_open anchor in wlan_hdd_main.c")
     path.write_text(src.replace(old_open, new_open, 1))
