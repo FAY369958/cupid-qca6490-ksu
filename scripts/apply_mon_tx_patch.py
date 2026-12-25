@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Complete 4-layer Monitor Injection Port (v3) for Xiaomi 12 (cupid):
-Derived from OnePlus 9 Pro (Madara273/Sakura.MTX-OP9-Pro @ 6b7df40d3a60)
-adapted cleanly to cupid's pinned baseline:
-  - qcacld-3.0        @ ac312f8b6d10072e794b1e999b157ecc5af2b14d
-  - qca-wifi-host-cmn @ 5ae9b5222bf885c01ae2abf6f75a2bfb263b0255
+Monitor injection patcher (v3) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
-Layers covered in this single script:
+Pinned baseline (sources.json):
+  - qcacld-3.0        @ ac312f8b
+  - qca-wifi-host-cmn @ 5ae9b522
+
+Layers:
   1. wlan_hdd_main.c: radiotap TX validation, vdev_id guard, pData=buf,
                       carrier_on + tx_queues_started, AND safe teardown via
                       cupid_mon_helper_stop() in hdd_stop() BEFORE vdev free.
@@ -22,7 +22,7 @@ Layers covered in this single script:
                       injection, and report completion count in
                       dp_tx_desc_release() for DP_TX_DESC_FLAG_TO_FW frames.
   5. dp_main.c:       dp_monitor_poll_tx_completions() in dp_interrupt_timer()
-                      (ported directly from OnePlus 9 Pro 6b7df40d3a60).
+                      (monitor/poll TX completion drain).
 """
 import pathlib
 import sys
@@ -217,7 +217,7 @@ if "cupid_mon_helper_stop" not in wma_src:
 
     helper_code = r"""
 /* -------------------------------------------------------------------------
- * Complete v3 Monitor Injection Helper (ported from OP9P 6b7df40d3a60)
+ * Monitor injection helper v3 (cupid / QCA6490)
  * - Hidden WMI_VDEV_TYPE_AP helper vdev with htt_cmn_pkt_type_raw & peer
  * - Pure DP (cdp_tx_send_exc) default + WMI fallback (mon_direct_dp=0)
  * - Full teardown on hdd_stop() / mode switch via cupid_mon_helper_stop()
@@ -656,7 +656,13 @@ static void cupid_mon_helper_work(struct work_struct *work)
 
 			qdf_nbuf_set_next(nbuf, NULL);
 			tx_exc.peer_id = CDP_INVALID_PEER;
-			tx_exc.tid = HTT_INVALID_TID;
+			/*
+			 * Use best-effort TID 0. HTT_TX_EXT_TID_INVALID(31) is
+			 * interpreted as "do not override TID", but the datapath
+			 * indexes pdev->stats.tid_stats.tid_tx_stats[ring_id][tid]
+			 * with CDP_MAX_DATA_TIDS=9 -> OOB/UBSAN panic on TX.
+			 */
+			tx_exc.tid = 0;
 			tx_exc.tx_encap_type = htt_cmn_pkt_type_raw;
 			tx_exc.sec_type = CDP_INVALID_SEC_TYPE;
 			tx_exc.is_tx_sniffer = 1;
@@ -742,6 +748,7 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
 	if (READ_ONCE(g_cupid_mon.stopping) ||
 	    qdf_nbuf_queue_len(&g_cupid_mon.pending) >= 64) {
 		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+		/* Caller (wma_tx_packet) frees on error status. */
 		return QDF_STATUS_E_BUSY;
 	}
 	g_cupid_mon.wma = wma;
@@ -754,9 +761,8 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
 	return QDF_STATUS_SUCCESS;
 }
 
-extern QDF_STATUS wma_mgmt_unified_cmd_send(struct wlan_objmgr_vdev *vdev,
-					    qdf_nbuf_t buf, uint32_t desc_id,
-					    void *mgmt_tx_params);
+/* WMI-layer mgmt tx (2-arg) is declared by wmi_unified_api.h; keep a
+ * fallback prototype only if needed by the include graph. */
 """
     proto_anchor = "QDF_STATUS wma_tx_packet("
     assert wma_src.count(proto_anchor) == 1, "proto_anchor mismatch in wma_data.c"
@@ -876,7 +882,7 @@ else:
     print("INFO: cupid_mon_dp_release_notify already present in dp_tx.c")
 
 # ---------------------------------------------------------------------------
-# 5. Patch dp_main.c (dp_monitor_poll_tx_completions from OP9P 6b7df40d3a60)
+# 5. Patch dp_main.c (dp_monitor_poll_tx_completions in dp_interrupt_timer)
 # ---------------------------------------------------------------------------
 dmain_src = dp_main_path.read_text()
 if "dp_monitor_poll_tx_completions" not in dmain_src:
