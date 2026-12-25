@@ -40,7 +40,7 @@ if [ ! -f "$TARGET" ]; then
     log "未找到原厂模块，未执行替换。"
     exit 1
 fi
-if [ -d /sys/module/qca_cld3_qca6490 ]; then
+if [ -d /sys/module/qca6490 ]; then
     log "QCA6490 驱动已在 post-fs-data 前加载；未替换运行中的驱动。"
     exit 1
 fi
