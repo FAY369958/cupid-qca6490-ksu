@@ -206,6 +206,11 @@ module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
 		 "Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct)");
 
+static bool mon_direct_dp = true;
+module_param(mon_direct_dp, bool, 0644);
+MODULE_PARM_DESC(mon_direct_dp,
+		 "Phase 2: inject via cdp_tx_send_exc (1=DP, 0=WMI)");
+
 struct cupid_mon_slot {
 	qdf_nbuf_t nbuf;
 	uint16_t desc_id;
@@ -566,6 +571,43 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		slot->nbuf = nbuf;
 		slot->desc_id = desc_id;
 		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+
+		if (mon_direct_dp) {
+			ol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);
+			struct cdp_tx_exception_metadata tx_exc = {0};
+			qdf_nbuf_t unsent;
+			uint16_t frm_len = (uint16_t)qdf_nbuf_len(nbuf);
+
+			spin_lock_irqsave(&g_cupid_mon.lock, flags);
+			if (slot->nbuf == nbuf && slot->desc_id == desc_id) {
+				slot->nbuf = NULL;
+				slot->desc_id = 0;
+			}
+			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+
+			qdf_nbuf_set_next(nbuf, NULL);
+			tx_exc.peer_id = CDP_INVALID_PEER;
+			tx_exc.tid = HTT_INVALID_TID;
+			tx_exc.tx_encap_type = htt_cmn_pkt_type_raw;
+			tx_exc.sec_type = CDP_INVALID_SEC_TYPE;
+			tx_exc.is_tx_sniffer = 1;
+			tx_exc.ppdu_cookie = desc_id;
+
+			unsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,
+						       nbuf, &tx_exc) : nbuf;
+			if (unsent) {
+				wma_err_rl("mon_helper: DP_FAIL vdev=%u freq=%u len=%u",
+					   g_cupid_mon.vdev_id, chanfreq, frm_len);
+				qdf_nbuf_free(unsent);
+			} else {
+				atomic64_inc(&g_cupid_mon.submitted);
+				wma_err_rl("mon_helper: DP_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
+					   desc_id, g_cupid_mon.vdev_id, chanfreq,
+					   frm_len,
+					   atomic64_read(&g_cupid_mon.submitted));
+			}
+			continue;
+		}
 
 		params.tx_frame = nbuf;
 		params.frm_len = (uint16_t)qdf_nbuf_len(nbuf);
