@@ -375,10 +375,8 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 
 	vdev_info.vdev_mac_addr = g_cupid_mon.mac_addr;
 	vdev_info.vdev_id = g_cupid_mon.vdev_id;
-	vdev_info.vdev_stats_id = g_cupid_mon.vdev_id;
 	vdev_info.op_mode = wlan_op_mode_ap;
 	vdev_info.subtype = wlan_op_subtype_none;
-	vdev_info.qdf_opmode = QDF_SAP_MODE;
 	status = cdp_vdev_attach(soc, wlan_objmgr_pdev_get_pdev_id(wma->pdev),
 				 &vdev_info);
 	if (QDF_IS_STATUS_ERROR(status)) {
@@ -475,6 +473,9 @@ fail:
 	cupid_mon_helper_destroy(wma);
 	return status;
 }
+
+bool cupid_mon_helper_complete(tp_wma_handle wma_handle, uint32_t desc_id,
+			       uint32_t status);
 
 bool cupid_mon_helper_complete(tp_wma_handle wma_handle, uint32_t desc_id,
 			       uint32_t status)
