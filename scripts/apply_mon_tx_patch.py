@@ -49,9 +49,7 @@ if "hdd_mon_hard_start_xmit" not in src:
 \t.ndo_stop = hdd_stop,
 \t.ndo_get_stats = hdd_get_stats,
 };"""
-    ops_replacement = """extern void cupid_mon_helper_stop(void);
-
-static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
+    ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 \t\t\t\t\t      struct net_device *net_dev)
 {
 \tstruct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(net_dev);
@@ -187,6 +185,9 @@ if "cupid_mon_helper_stop();" not in src:
         "\t}\n\n"
         + stop_anchor
     )
+    hdd_stop_sig = "static int hdd_stop(struct net_device *net_dev)"
+    assert src.count(hdd_stop_sig) == 1, "hdd_stop_sig mismatch in wlan_hdd_main.c"
+    src = src.replace(hdd_stop_sig, "extern void cupid_mon_helper_stop(void);\n\n" + hdd_stop_sig, 1)
     assert src.count(stop_anchor) == 1, "stop_anchor mismatch in wlan_hdd_main.c"
     src = src.replace(stop_anchor, stop_replace, 1)
     print("OK: patched hdd_stop teardown hook in wlan_hdd_main.c")
