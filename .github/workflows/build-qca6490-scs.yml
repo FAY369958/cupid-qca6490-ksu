@@ -90,7 +90,7 @@ jobs:
           }
 
           # Package KSU ZIP (keeps safe post-fs-data guard against blind bootloop)
-          cp ksu-repo/ksu/module.prop ksu-repo/ksu/customize.sh ksu-repo/ksu/post-fs-data.sh pkg/
+          cp ksu-repo/ksu/module.prop ksu-repo/ksu/customize.sh ksu-repo/ksu/post-fs-data.sh ksu-repo/ksu/service.sh pkg/
           cp out-ko/qca_cld3_qca6490.ko pkg/
           printf '%s\n' \
             "system.version=V13.0.28.0.SLCCNXM" \

@@ -1,29 +1,45 @@
 #!/usr/bin/env python3
 """
-Phase 1 Monitor Injection Port for Xiaomi 12 (cupid, qcacld-3.0 @ ac312f8b):
-Derived from OnePlus 9 Pro (Madara273/Sakura.MTX-OP9-Pro, QCA6490 base):
-  - wlan_hdd_main.c: radiotap TX validation, vdev_id guard, pData=buf, carrier_on
-  - wma_data.c:      workqueue-backed hidden WMI_VDEV_TYPE_AP helper vdev with
-                     htt_cmn_pkt_type_raw + self-peer + vdev_start + AUTH +
-                     vdev_up, transmitting via wmi_mgmt_unified_cmd_send() with
-                     tagged desc_id (0xE000 | seq)
-  - wma_mgmt.c:      intercept tagged desc_id in wma_process_mgmt_tx_completion()
-                     to log real FW status and free qdf_nbuf cleanly (no leak,
-                     no "Mgmt descriptor unavailable" spam)
+Complete 4-layer Monitor Injection Port (v3) for Xiaomi 12 (cupid):
+Derived from OnePlus 9 Pro (Madara273/Sakura.MTX-OP9-Pro @ 6b7df40d3a60)
+adapted cleanly to cupid's pinned baseline:
+  - qcacld-3.0        @ ac312f8b6d10072e794b1e999b157ecc5af2b14d
+  - qca-wifi-host-cmn @ 5ae9b5222bf885c01ae2abf6f75a2bfb263b0255
+
+Layers covered in this single script:
+  1. wlan_hdd_main.c: radiotap TX validation, vdev_id guard, pData=buf,
+                      carrier_on + tx_queues_started, AND safe teardown via
+                      cupid_mon_helper_stop() in hdd_stop() BEFORE vdev free.
+  2. wma_data.c:      workqueue-backed hidden WMI_VDEV_TYPE_AP helper vdev
+                      with htt_cmn_pkt_type_raw + self-peer + vdev_start +
+                      AUTH + 3-arg vdev_up, BOTH Pure DP (cdp_tx_send_exc) and
+                      WMI (wmi_mgmt_unified_cmd_send) paths, runtime toggles
+                      (mon_helper_enable, mon_direct_dp), and read-only
+                      mon_stats sysfs counter.
+  3. wma_mgmt.c:      tagged desc_id (0xE000|seq) completion interception,
+                      DMA unmap + qdf_nbuf_free (zero leak).
+  4. dp_tx.c:         allow non-DATA frames in dp_tx_prepare_raw() for raw
+                      injection, and report completion count in
+                      dp_tx_desc_release() for DP_TX_DESC_FLAG_TO_FW frames.
+  5. dp_main.c:       dp_monitor_poll_tx_completions() in dp_interrupt_timer()
+                      (ported directly from OnePlus 9 Pro 6b7df40d3a60).
 """
 import pathlib
 import sys
 
-hdd_path = pathlib.Path(sys.argv[1])
+hdd_path = pathlib.Path(sys.argv[1]).resolve()
 wma_data_path = hdd_path.parents[2] / "wma/src/wma_data.c"
 wma_mgmt_path = hdd_path.parents[2] / "wma/src/wma_mgmt.c"
+cmn_dp_dir = hdd_path.parents[4] / "qca-wifi-host-cmn/dp/wifi3.0"
+dp_tx_path = cmn_dp_dir / "dp_tx.c"
+dp_main_path = cmn_dp_dir / "dp_main.c"
 
-for p in (hdd_path, wma_data_path, wma_mgmt_path):
+for p in (hdd_path, wma_data_path, wma_mgmt_path, dp_tx_path, dp_main_path):
     if not p.exists():
         raise SystemExit(f"ERROR: missing expected file: {p}")
 
 # ---------------------------------------------------------------------------
-# 1. Patch wlan_hdd_main.c
+# 1. Patch wlan_hdd_main.c (TX ops + carrier_on + teardown in hdd_stop)
 # ---------------------------------------------------------------------------
 src = hdd_path.read_text()
 
@@ -33,8 +49,9 @@ if "hdd_mon_hard_start_xmit" not in src:
 \t.ndo_stop = hdd_stop,
 \t.ndo_get_stats = hdd_get_stats,
 };"""
+    ops_replacement = """extern void cupid_mon_helper_stop(void);
 
-    ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
+static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 \t\t\t\t\t      struct net_device *net_dev)
 {
 \tstruct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(net_dev);
@@ -51,17 +68,14 @@ if "hdd_mon_hard_start_xmit" not in src:
 \t\t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
-
 \tif (skb_linearize(skb)) {
 \t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
-
 \tif (skb->len < 24) {
 \t\tkfree_skb(skb);
 \t\treturn NETDEV_TX_OK;
 \t}
-
 \t/* Ignore non-radiotap kernel traffic on monitor interface */
 \tif (skb->len < 8 || skb->data[0] != 0 || skb->data[1] != 0) {
 \t\tkfree_skb(skb);
@@ -141,9 +155,7 @@ static const struct net_device_ops wlan_mon_drv_ops = {
 \t.ndo_get_stats = hdd_get_stats,
 \t.ndo_start_xmit = hdd_mon_hard_start_xmit,
 };"""
-
-    if src.count(ops_anchor) != 1:
-        raise SystemExit("ERROR: could not uniquely match wlan_mon_drv_ops in wlan_hdd_main.c")
+    assert src.count(ops_anchor) == 1, "ops_anchor mismatch in wlan_hdd_main.c"
     src = src.replace(ops_anchor, ops_replacement, 1)
     print("OK: patched wlan_mon_drv_ops in wlan_hdd_main.c")
 else:
@@ -161,19 +173,32 @@ if "mon_tx: carrier_on" not in src:
 \t\t\thdd_err("mon_tx: skip carrier_on (vdev=255 mode=%d)",
 \t\t\t\tadapter->device_mode);
 \t\t}"""
-    if src.count(old_open) != 1:
-        raise SystemExit("ERROR: could not uniquely match __hdd_mon_open anchor in wlan_hdd_main.c")
+    assert src.count(old_open) == 1, "old_open mismatch in wlan_hdd_main.c"
     src = src.replace(old_open, new_open, 1)
     print("OK: patched __hdd_mon_open in wlan_hdd_main.c")
+
+if "cupid_mon_helper_stop();" not in src:
+    stop_anchor = "\terrno = hdd_stop_no_trans(net_dev);"
+    stop_replace = (
+        "\t{\n"
+        "\t\tstruct hdd_adapter *__mon_adp = WLAN_HDD_GET_PRIV_PTR(net_dev);\n"
+        "\t\tif (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE)\n"
+        "\t\t\tcupid_mon_helper_stop();\n"
+        "\t}\n\n"
+        + stop_anchor
+    )
+    assert src.count(stop_anchor) == 1, "stop_anchor mismatch in wlan_hdd_main.c"
+    src = src.replace(stop_anchor, stop_replace, 1)
+    print("OK: patched hdd_stop teardown hook in wlan_hdd_main.c")
 
 hdd_path.write_text(src)
 
 # ---------------------------------------------------------------------------
-# 2. Patch wma_data.c with Phase 1 OP9P-style WMI_VDEV_TYPE_AP helper vdev
+# 2. Patch wma_data.c (full lifecycle + Pure DP + WMI + mon_stats)
 # ---------------------------------------------------------------------------
 wma_src = wma_data_path.read_text()
 
-if "cupid_mon_helper_complete" not in wma_src:
+if "cupid_mon_helper_stop" not in wma_src:
     inc_anchor = '#include "qdf_util.h"'
     inc_insert = (
         inc_anchor + '\n'
@@ -186,15 +211,16 @@ if "cupid_mon_helper_complete" not in wma_src:
         '#include "cdp_txrx_cmn.h"\n'
         '#include "cdp_txrx_peer_ops.h"\n'
     )
-    if wma_src.count(inc_anchor) != 1:
-        raise SystemExit("ERROR: could not match #include anchor in wma_data.c")
+    assert wma_src.count(inc_anchor) == 1, "inc_anchor mismatch in wma_data.c"
     wma_src = wma_src.replace(inc_anchor, inc_insert, 1)
 
     helper_code = r"""
 /* -------------------------------------------------------------------------
- * Phase 1 Monitor Injection Helper (ported from OnePlus 9 Pro QCA6490 base)
- * Creates a hidden WMI_VDEV_TYPE_AP helper vdev with htt_cmn_pkt_type_raw
- * and a self-peer so QCA6490 firmware actually transmits injected frames.
+ * Complete v3 Monitor Injection Helper (ported from OP9P 6b7df40d3a60)
+ * - Hidden WMI_VDEV_TYPE_AP helper vdev with htt_cmn_pkt_type_raw & peer
+ * - Pure DP (cdp_tx_send_exc) default + WMI fallback (mon_direct_dp=0)
+ * - Full teardown on hdd_stop() / mode switch via cupid_mon_helper_stop()
+ * - Read-only /sys/module/qca6490/parameters/mon_stats diagnostics
  * ------------------------------------------------------------------------- */
 #define CUPID_MON_DESC_TAG       0xE000U
 #define CUPID_MON_DESC_TAG_MASK  0xF000U
@@ -209,7 +235,7 @@ MODULE_PARM_DESC(mon_helper_enable,
 static bool mon_direct_dp = true;
 module_param(mon_direct_dp, bool, 0644);
 MODULE_PARM_DESC(mon_direct_dp,
-		 "Phase 2: inject via cdp_tx_send_exc (1=DP, 0=WMI)");
+		 "Inject via cdp_tx_send_exc (1=Pure DP default, 0=WMI)");
 
 struct cupid_mon_slot {
 	qdf_nbuf_t nbuf;
@@ -218,6 +244,7 @@ struct cupid_mon_slot {
 
 struct cupid_mon_helper_ctx {
 	bool initialized;
+	bool stopping;
 	spinlock_t lock;
 	struct mutex helper_lock;
 	qdf_nbuf_queue_t pending;
@@ -226,7 +253,6 @@ struct cupid_mon_helper_ctx {
 	uint8_t mon_vdev_id;
 	uint32_t pending_freq;
 
-	/* Helper vdev state (protected by helper_lock) */
 	bool created;
 	bool wmi_created;
 	bool dp_attached;
@@ -239,22 +265,64 @@ struct cupid_mon_helper_ctx {
 	uint32_t chanfreq;
 	uint8_t mac_addr[QDF_MAC_ADDR_SIZE];
 
-	/* TX completion tracking (protected by lock) */
 	uint16_t seq;
 	struct cupid_mon_slot slots[CUPID_MON_SLOT_COUNT];
-	atomic64_t submitted;
-	atomic64_t completed_ok;
-	atomic64_t completed_err;
+	atomic64_t dp_submitted;
+	atomic64_t dp_failed;
+	atomic64_t dp_released;
+	atomic64_t wmi_submitted;
+	atomic64_t wmi_ok;
+	atomic64_t wmi_err;
 };
 
 static struct cupid_mon_helper_ctx g_cupid_mon;
+
+static int cupid_mon_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"ready=%u helper_vdev=%u mon_vdev=%u freq=%u stopping=%u "
+		"dp_sub=%lld dp_fail=%lld dp_rel=%lld "
+		"wmi_sub=%lld wmi_ok=%lld wmi_err=%lld\n",
+		READ_ONCE(g_cupid_mon.created),
+		READ_ONCE(g_cupid_mon.vdev_id),
+		READ_ONCE(g_cupid_mon.owner_mon_vdev_id),
+		READ_ONCE(g_cupid_mon.chanfreq),
+		READ_ONCE(g_cupid_mon.stopping),
+		atomic64_read(&g_cupid_mon.dp_submitted),
+		atomic64_read(&g_cupid_mon.dp_failed),
+		atomic64_read(&g_cupid_mon.dp_released),
+		atomic64_read(&g_cupid_mon.wmi_submitted),
+		atomic64_read(&g_cupid_mon.wmi_ok),
+		atomic64_read(&g_cupid_mon.wmi_err));
+}
+
+static const struct kernel_param_ops cupid_mon_stats_ops = {
+	.get = cupid_mon_stats_get,
+};
+module_param_cb(mon_stats, &cupid_mon_stats_ops, NULL, 0444);
+
+void cupid_mon_dp_release_notify(uint8_t comp_status);
+void cupid_mon_dp_release_notify(uint8_t comp_status)
+{
+	(void)comp_status;
+	atomic64_inc(&g_cupid_mon.dp_released);
+}
 
 static void cupid_mon_helper_destroy(tp_wma_handle wma)
 {
 	ol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);
 
-	if (!wma || !wma->wmi_handle)
+	if (!wma || !wma->wmi_handle) {
+		g_cupid_mon.created = false;
+		g_cupid_mon.wmi_created = false;
+		g_cupid_mon.dp_attached = false;
+		g_cupid_mon.dp_peer_attached = false;
+		g_cupid_mon.fw_peer_created = false;
+		g_cupid_mon.wmi_started = false;
+		g_cupid_mon.wmi_up = false;
+		g_cupid_mon.chanfreq = 0;
 		return;
+	}
 
 	if (g_cupid_mon.wmi_up) {
 		wmi_unified_vdev_down_send(wma->wmi_handle,
@@ -294,6 +362,35 @@ static void cupid_mon_helper_destroy(tp_wma_handle wma)
 			g_cupid_mon.vdev_id, g_cupid_mon.owner_mon_vdev_id);
 	g_cupid_mon.created = false;
 	g_cupid_mon.chanfreq = 0;
+}
+
+void cupid_mon_helper_stop(void);
+void cupid_mon_helper_stop(void)
+{
+	unsigned long flags;
+	qdf_nbuf_t nbuf;
+	tp_wma_handle wma;
+
+	if (!READ_ONCE(g_cupid_mon.initialized))
+		return;
+
+	spin_lock_irqsave(&g_cupid_mon.lock, flags);
+	WRITE_ONCE(g_cupid_mon.stopping, true);
+	while ((nbuf = qdf_nbuf_queue_remove(&g_cupid_mon.pending)) != NULL)
+		qdf_nbuf_free(nbuf);
+	wma = g_cupid_mon.wma;
+	spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+
+	cancel_work_sync(&g_cupid_mon.work);
+
+	mutex_lock(&g_cupid_mon.helper_lock);
+	cupid_mon_helper_destroy(wma);
+	mutex_unlock(&g_cupid_mon.helper_lock);
+
+	spin_lock_irqsave(&g_cupid_mon.lock, flags);
+	WRITE_ONCE(g_cupid_mon.stopping, false);
+	spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+	wma_err("mon_helper: STOP cleanup complete");
 }
 
 static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
@@ -337,13 +434,9 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 	mon_mlme = wlan_vdev_mlme_get_cmpt_obj(mon_vdev);
 	mon_chan = wlan_vdev_get_active_channel(mon_vdev);
 	mon_mac = wlan_vdev_mlme_get_macaddr(mon_vdev);
-	if (!mon_mlme || !mon_chan || !mon_mac) {
-		wma_err("mon_helper: missing mon vdev info (mlme=%pK chan=%pK mac=%pK)",
-			mon_mlme, mon_chan, mon_mac);
+	if (!mon_mlme || !mon_chan || !mon_mac)
 		return QDF_STATUS_E_INVAL;
-	}
 
-	/* Find an unused vdev_id slot */
 	max_id = wma->max_bssid;
 	g_cupid_mon.vdev_id = 0xFF;
 	for (i = max_id - 1; i >= 0; i--) {
@@ -354,12 +447,9 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 			break;
 		}
 	}
-	if (g_cupid_mon.vdev_id == 0xFF) {
-		wma_err("mon_helper: no free vdev_id slot (max=%d)", max_id);
+	if (g_cupid_mon.vdev_id == 0xFF)
 		return QDF_STATUS_E_RESOURCES;
-	}
 
-	/* Distinct locally-administered MAC */
 	qdf_mem_copy(g_cupid_mon.mac_addr, mon_mac, QDF_MAC_ADDR_SIZE);
 	g_cupid_mon.mac_addr[0] = (g_cupid_mon.mac_addr[0] ^ 0x04) | 0x02;
 	g_cupid_mon.mac_addr[0] &= ~0x01;
@@ -371,10 +461,8 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 	create.nss_5g = 1;
 	status = wmi_unified_vdev_create_send(wma->wmi_handle,
 					      g_cupid_mon.mac_addr, &create);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		wma_err("mon_helper: vdev_create failed status=%d", status);
+	if (QDF_IS_STATUS_ERROR(status))
 		goto fail;
-	}
 	g_cupid_mon.wmi_created = true;
 	msleep(40);
 
@@ -384,36 +472,27 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 	vdev_info.subtype = wlan_op_subtype_none;
 	status = cdp_vdev_attach(soc, wlan_objmgr_pdev_get_pdev_id(wma->pdev),
 				 &vdev_info);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		wma_err("mon_helper: cdp_vdev_attach failed status=%d", status);
+	if (QDF_IS_STATUS_ERROR(status))
 		goto fail;
-	}
 	g_cupid_mon.dp_attached = true;
 
 	encap.vdev_id = g_cupid_mon.vdev_id;
 	encap.param_id = wmi_vdev_param_tx_encap_type;
 	encap.param_value = htt_cmn_pkt_type_raw;
-	status = wmi_unified_vdev_set_param_send(wma->wmi_handle, &encap);
-	if (QDF_IS_STATUS_ERROR(status))
-		wma_err("mon_helper: tx_encap_type=RAW failed status=%d (continuing)",
-			status);
+	(void)wmi_unified_vdev_set_param_send(wma->wmi_handle, &encap);
 
 	status = cdp_peer_create(soc, g_cupid_mon.vdev_id,
 				 g_cupid_mon.mac_addr);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		wma_err("mon_helper: cdp_peer_create failed status=%d", status);
+	if (QDF_IS_STATUS_ERROR(status))
 		goto fail;
-	}
 	g_cupid_mon.dp_peer_attached = true;
 
 	peer.peer_addr = g_cupid_mon.mac_addr;
 	peer.peer_type = WMI_PEER_TYPE_DEFAULT;
 	peer.vdev_id = g_cupid_mon.vdev_id;
 	status = wmi_unified_peer_create_send(wma->wmi_handle, &peer);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		wma_err("mon_helper: fw peer_create failed status=%d", status);
+	if (QDF_IS_STATUS_ERROR(status))
 		goto fail;
-	}
 	g_cupid_mon.fw_peer_created = true;
 	msleep(30);
 
@@ -444,11 +523,8 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 	start.regdomain = dfs_region;
 	start.he_ops = mon_mlme->proto.he_ops_info.he_ops;
 	status = wmi_unified_vdev_start_send(wma->wmi_handle, &start);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		wma_err("mon_helper: vdev_start failed status=%d freq=%u",
-			status, chanfreq);
+	if (QDF_IS_STATUS_ERROR(status))
 		goto fail;
-	}
 	g_cupid_mon.wmi_started = true;
 	msleep(40);
 
@@ -461,10 +537,8 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 	up.vdev_id = g_cupid_mon.vdev_id;
 	status = wmi_unified_vdev_up_send(wma->wmi_handle,
 					  g_cupid_mon.mac_addr, &up);
-	if (QDF_IS_STATUS_ERROR(status)) {
-		wma_err("mon_helper: vdev_up failed status=%d", status);
+	if (QDF_IS_STATUS_ERROR(status))
 		goto fail;
-	}
 	g_cupid_mon.wmi_up = true;
 	g_cupid_mon.chanfreq = chanfreq;
 	g_cupid_mon.created = true;
@@ -475,6 +549,8 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 	return QDF_STATUS_SUCCESS;
 
 fail:
+	wma_err("mon_helper: ENSURE_FAIL status=%d vdev=%u freq=%u",
+		status, g_cupid_mon.vdev_id, chanfreq);
 	cupid_mon_helper_destroy(wma);
 	return status;
 }
@@ -490,6 +566,7 @@ bool cupid_mon_helper_complete(tp_wma_handle wma_handle, uint32_t desc_id,
 	unsigned long flags;
 	bool matched = false;
 
+	(void)wma_handle;
 	if ((desc_id & CUPID_MON_DESC_TAG_MASK) != CUPID_MON_DESC_TAG)
 		return false;
 
@@ -508,19 +585,19 @@ bool cupid_mon_helper_complete(tp_wma_handle wma_handle, uint32_t desc_id,
 
 	if (nbuf) {
 		qdf_nbuf_unmap_single(cds_get_context(QDF_MODULE_ID_QDF_DEVICE),
-				     nbuf, QDF_DMA_TO_DEVICE);
+				      nbuf, QDF_DMA_TO_DEVICE);
 		qdf_nbuf_free(nbuf);
 	}
 
 	if (status == 0)
-		atomic64_inc(&g_cupid_mon.completed_ok);
+		atomic64_inc(&g_cupid_mon.wmi_ok);
 	else
-		atomic64_inc(&g_cupid_mon.completed_err);
+		atomic64_inc(&g_cupid_mon.wmi_err);
 
 	wma_err_rl("mon_helper: TX_COMP desc=0x%x status=%u matched=%d ok=%lld err=%lld",
 		   desc_id, status, matched,
-		   atomic64_read(&g_cupid_mon.completed_ok),
-		   atomic64_read(&g_cupid_mon.completed_err));
+		   atomic64_read(&g_cupid_mon.wmi_ok),
+		   atomic64_read(&g_cupid_mon.wmi_err));
 	return true;
 }
 
@@ -540,6 +617,10 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		uint16_t desc_id;
 
 		spin_lock_irqsave(&g_cupid_mon.lock, flags);
+		if (READ_ONCE(g_cupid_mon.stopping)) {
+			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+			break;
+		}
 		nbuf = qdf_nbuf_queue_remove(&g_cupid_mon.pending);
 		wma = g_cupid_mon.wma;
 		mon_vdev_id = g_cupid_mon.mon_vdev_id;
@@ -564,12 +645,6 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		desc_id = CUPID_MON_DESC_TAG |
 			  ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);
 		slot = &g_cupid_mon.slots[desc_id % CUPID_MON_SLOT_COUNT];
-		if (slot->nbuf) {
-			qdf_nbuf_free(slot->nbuf);
-			slot->nbuf = NULL;
-		}
-		slot->nbuf = nbuf;
-		slot->desc_id = desc_id;
 		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 
 		if (mon_direct_dp) {
@@ -577,13 +652,6 @@ static void cupid_mon_helper_work(struct work_struct *work)
 			struct cdp_tx_exception_metadata tx_exc = {0};
 			qdf_nbuf_t unsent;
 			uint16_t frm_len = (uint16_t)qdf_nbuf_len(nbuf);
-
-			spin_lock_irqsave(&g_cupid_mon.lock, flags);
-			if (slot->nbuf == nbuf && slot->desc_id == desc_id) {
-				slot->nbuf = NULL;
-				slot->desc_id = 0;
-			}
-			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 
 			qdf_nbuf_set_next(nbuf, NULL);
 			tx_exc.peer_id = CDP_INVALID_PEER;
@@ -596,18 +664,28 @@ static void cupid_mon_helper_work(struct work_struct *work)
 			unsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,
 						       nbuf, &tx_exc) : nbuf;
 			if (unsent) {
+				atomic64_inc(&g_cupid_mon.dp_failed);
 				wma_err_rl("mon_helper: DP_FAIL vdev=%u freq=%u len=%u",
 					   g_cupid_mon.vdev_id, chanfreq, frm_len);
 				qdf_nbuf_free(unsent);
 			} else {
-				atomic64_inc(&g_cupid_mon.submitted);
+				atomic64_inc(&g_cupid_mon.dp_submitted);
 				wma_err_rl("mon_helper: DP_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
 					   desc_id, g_cupid_mon.vdev_id, chanfreq,
 					   frm_len,
-					   atomic64_read(&g_cupid_mon.submitted));
+					   atomic64_read(&g_cupid_mon.dp_submitted));
 			}
 			continue;
 		}
+
+		spin_lock_irqsave(&g_cupid_mon.lock, flags);
+		if (slot->nbuf) {
+			qdf_nbuf_free(slot->nbuf);
+			slot->nbuf = NULL;
+		}
+		slot->nbuf = nbuf;
+		slot->desc_id = desc_id;
+		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 
 		params.tx_frame = nbuf;
 		params.frm_len = (uint16_t)qdf_nbuf_len(nbuf);
@@ -618,10 +696,10 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		params.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
 
 		if (!params.qdf_ctx) {
-			wma_err_rl("mon_helper: qdf_ctx is NULL, dropping frame");
 			status = QDF_STATUS_E_INVAL;
 		} else {
-			status = wmi_mgmt_unified_cmd_send(wma->wmi_handle, &params);
+			status = wmi_mgmt_unified_cmd_send(wma->wmi_handle,
+							   &params);
 		}
 		if (QDF_IS_STATUS_ERROR(status)) {
 			spin_lock_irqsave(&g_cupid_mon.lock, flags);
@@ -630,15 +708,15 @@ static void cupid_mon_helper_work(struct work_struct *work)
 				slot->desc_id = 0;
 			}
 			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
-			wma_err_rl("mon_helper: wmi_mgmt_unified_cmd_send fail=%d vdev=%u freq=%u",
+			wma_err_rl("mon_helper: WMI_FAIL=%d vdev=%u freq=%u",
 				   status, params.vdev_id, chanfreq);
 			qdf_nbuf_free(nbuf);
 		} else {
-			atomic64_inc(&g_cupid_mon.submitted);
+			atomic64_inc(&g_cupid_mon.wmi_submitted);
 			wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
 				   desc_id, params.vdev_id, chanfreq,
 				   params.frm_len,
-				   atomic64_read(&g_cupid_mon.submitted));
+				   atomic64_read(&g_cupid_mon.wmi_submitted));
 		}
 	}
 	mutex_unlock(&g_cupid_mon.helper_lock);
@@ -660,7 +738,8 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
 	}
 
 	spin_lock_irqsave(&g_cupid_mon.lock, flags);
-	if (qdf_nbuf_queue_len(&g_cupid_mon.pending) >= 64) {
+	if (READ_ONCE(g_cupid_mon.stopping) ||
+	    qdf_nbuf_queue_len(&g_cupid_mon.pending) >= 64) {
 		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 		return QDF_STATUS_E_BUSY;
 	}
@@ -678,10 +757,8 @@ extern QDF_STATUS wma_mgmt_unified_cmd_send(struct wlan_objmgr_vdev *vdev,
 					    qdf_nbuf_t buf, uint32_t desc_id,
 					    void *mgmt_tx_params);
 """
-
     proto_anchor = "QDF_STATUS wma_tx_packet("
-    if wma_src.count(proto_anchor) != 1:
-        raise SystemExit("ERROR: could not uniquely match wma_tx_packet in wma_data.c")
+    assert wma_src.count(proto_anchor) == 1, "proto_anchor mismatch in wma_data.c"
     wma_src = wma_src.replace(proto_anchor, helper_code + "\n" + proto_anchor, 1)
 
     tx_anchor = (
@@ -717,16 +794,15 @@ extern QDF_STATUS wma_mgmt_unified_cmd_send(struct wlan_objmgr_vdev *vdev,
         "\t\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
         "\t}"
     )
-    if wma_src.count(tx_anchor) != 1:
-        raise SystemExit("ERROR: could not uniquely match wlan_mgmt_txrx_mgmt_frame_tx in wma_data.c")
+    assert wma_src.count(tx_anchor) == 1, "tx_anchor mismatch in wma_data.c"
     wma_src = wma_src.replace(tx_anchor, tx_replace, 1)
     wma_data_path.write_text(wma_src)
-    print("OK: patched wma_data.c (Phase 1 OP9P AP helper vdev + workqueue + desc_id tracking)")
+    print("OK: patched wma_data.c (v3 lifecycle + Pure DP + WMI + mon_stats)")
 else:
-    print("INFO: cupid_mon_helper already present in wma_data.c")
+    print("INFO: cupid_mon_helper_stop already present in wma_data.c")
 
 # ---------------------------------------------------------------------------
-# 3. Patch wma_mgmt.c to intercept tagged desc_id completions cleanly
+# 3. Patch wma_mgmt.c (tagged desc_id completion hook)
 # ---------------------------------------------------------------------------
 wma_mgmt_src = wma_mgmt_path.read_text()
 if "cupid_mon_helper_complete" not in wma_mgmt_src:
@@ -739,8 +815,7 @@ if "cupid_mon_helper_complete" not in wma_mgmt_src:
         "\t\t\t\t      uint32_t desc_id, uint32_t status);\n\n"
         + mgmt_anchor
     )
-    if wma_mgmt_src.count(mgmt_anchor) != 1:
-        raise SystemExit("ERROR: could not match wma_process_mgmt_tx_completion in wma_mgmt.c")
+    assert wma_mgmt_src.count(mgmt_anchor) == 1, "mgmt_anchor mismatch in wma_mgmt.c"
     wma_mgmt_src = wma_mgmt_src.replace(mgmt_anchor, mgmt_decl, 1)
 
     hook_anchor = "\tbuf = mgmt_txrx_get_nbuf(pdev, desc_id);"
@@ -749,10 +824,105 @@ if "cupid_mon_helper_complete" not in wma_mgmt_src:
         "\t\treturn 0;\n\n"
         + hook_anchor
     )
-    if wma_mgmt_src.count(hook_anchor) != 1:
-        raise SystemExit("ERROR: could not match mgmt_txrx_get_nbuf hook anchor in wma_mgmt.c")
+    assert wma_mgmt_src.count(hook_anchor) == 1, "hook_anchor mismatch in wma_mgmt.c"
     wma_mgmt_src = wma_mgmt_src.replace(hook_anchor, hook_replace, 1)
     wma_mgmt_path.write_text(wma_mgmt_src)
     print("OK: patched wma_mgmt.c (tagged desc_id completion hook)")
 else:
-    print("INFO: cupid_mon_helper_complete hook already present in wma_mgmt.c")
+    print("INFO: cupid_mon_helper_complete already present in wma_mgmt.c")
+
+# ---------------------------------------------------------------------------
+# 4. Patch dp_tx.c (allow non-DATA raw frames + DP completion counter)
+# ---------------------------------------------------------------------------
+dtx_src = dp_tx_path.read_text()
+if "cupid_mon_dp_release_notify" not in dtx_src:
+    decl_anchor = "static void\ndp_tx_desc_release("
+    decl_insert = "extern void cupid_mon_dp_release_notify(uint8_t comp_status);\n\n" + decl_anchor
+    assert dtx_src.count(decl_anchor) == 1, "decl_anchor mismatch in dp_tx.c"
+    dtx_src = dtx_src.replace(decl_anchor, decl_insert, 1)
+
+    rel_anchor = "\tdp_tx_desc_free(soc, tx_desc, desc_pool_id);"
+    rel_replace = (
+        "\tif (tx_desc->flags & DP_TX_DESC_FLAG_TO_FW)\n"
+        "\t\tcupid_mon_dp_release_notify(comp_status);\n"
+        + rel_anchor
+    )
+    assert dtx_src.count(rel_anchor) == 1, "rel_anchor mismatch in dp_tx.c"
+    dtx_src = dtx_src.replace(rel_anchor, rel_replace, 1)
+
+    raw_anchor = (
+        "\t/* Continue only if frames are of DATA type */\n"
+        "\tif (!DP_FRAME_IS_DATA(qos_wh)) {\n"
+        "\t\tDP_STATS_INC(vdev, tx_i.raw.invalid_raw_pkt_datatype, 1);\n"
+        "\t\tdp_tx_debug(\"Pkt. recd is of not data type\");\n"
+        "\t\tgoto error;\n"
+        "\t}"
+    )
+    raw_replace = (
+        "\t/* Allow non-DATA raw frames when tx_encap_type is RAW (monitor injection) */\n"
+        "\tif (!DP_FRAME_IS_DATA(qos_wh) && vdev->tx_encap_type != htt_cmn_pkt_type_raw) {\n"
+        "\t\tDP_STATS_INC(vdev, tx_i.raw.invalid_raw_pkt_datatype, 1);\n"
+        "\t\tdp_tx_debug(\"Pkt. recd is of not data type\");\n"
+        "\t\tgoto error;\n"
+        "\t}"
+    )
+    assert dtx_src.count(raw_anchor) == 1, "raw_anchor mismatch in dp_tx.c"
+    dtx_src = dtx_src.replace(raw_anchor, raw_replace, 1)
+
+    dp_tx_path.write_text(dtx_src)
+    print("OK: patched dp_tx.c (allow raw non-DATA + DP completion notify)")
+else:
+    print("INFO: cupid_mon_dp_release_notify already present in dp_tx.c")
+
+# ---------------------------------------------------------------------------
+# 5. Patch dp_main.c (dp_monitor_poll_tx_completions from OP9P 6b7df40d3a60)
+# ---------------------------------------------------------------------------
+dmain_src = dp_main_path.read_text()
+if "dp_monitor_poll_tx_completions" not in dmain_src:
+    timer_anchor = "static void dp_interrupt_timer(void *arg)"
+    poll_fn = """static void dp_monitor_poll_tx_completions(struct dp_soc *soc)
+{
+\tuint32_t quota = 64, done;
+\tint ctx, ring;
+
+\tif (!soc || soc->intr_mode != DP_INTR_POLL ||
+\t    !soc->cdp_soc.ol_ops || !soc->cdp_soc.ol_ops->get_con_mode ||
+\t    soc->cdp_soc.ol_ops->get_con_mode() != QDF_GLOBAL_MONITOR_MODE)
+\t\treturn;
+\tfor (ctx = 0; ctx < wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx); ctx++) {
+\t\tstruct dp_intr *intr = &soc->intr_ctx[ctx];
+
+\t\tfor (ring = 0; ring < MAX_TCL_DATA_RINGS; ring++) {
+\t\t\tif (!(intr->tx_ring_mask & BIT(ring)) ||
+\t\t\t    !soc->tx_comp_ring[ring].hal_srng)
+\t\t\t\tcontinue;
+\t\t\tdone = dp_tx_comp_handler(intr, soc,
+\t\t\t\t\t\t  soc->tx_comp_ring[ring].hal_srng,
+\t\t\t\t\t\t  ring, quota);
+\t\t\tif (done)
+\t\t\t\tintr->intr_stats.num_tx_ring_masks[ring]++;
+\t\t\tif (done >= quota)
+\t\t\t\treturn;
+\t\t\tquota -= done;
+\t\t}
+\t}
+}
+
+"""
+    assert dmain_src.count(timer_anchor) == 1, "timer_anchor mismatch in dp_main.c"
+    dmain_src = dmain_src.replace(timer_anchor, poll_fn + timer_anchor, 1)
+
+    call_anchor = "\tif (!qdf_atomic_read(&soc->cmn_init_done))\n\t\treturn;\n\n\tif (dp_monitor_is_chan_band_known(pdev)) {"
+    call_replace = (
+        "\tif (!qdf_atomic_read(&soc->cmn_init_done))\n"
+        "\t\treturn;\n"
+        "\tdp_monitor_poll_tx_completions(soc);\n\n"
+        "\tif (dp_monitor_is_chan_band_known(pdev)) {"
+    )
+    assert dmain_src.count(call_anchor) == 1, "call_anchor mismatch in dp_main.c"
+    dmain_src = dmain_src.replace(call_anchor, call_replace, 1)
+
+    dp_main_path.write_text(dmain_src)
+    print("OK: patched dp_main.c (dp_monitor_poll_tx_completions)")
+else:
+    print("INFO: dp_monitor_poll_tx_completions already present in dp_main.c")
