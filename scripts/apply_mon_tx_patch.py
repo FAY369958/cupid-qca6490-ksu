@@ -173,6 +173,18 @@ if "mon_tx: carrier_on" not in src:
 \t\t\t\t\t : QDF_STATUS_E_INVAL;
 \t\t\thdd_err("mon_tx: raw_encap set vdev=%u status=%d",
 \t\t\t\tadapter->vdev_id, raw_status);
+\t\t\t/* V2 flow-control pool is not pre-mapped for monitor vdev.
+\t\t\t * Map it here (process context) so dp_tx_desc_alloc() works.
+\t\t\t * Matches hdd_v2_flow_pool_map(); create_flow_pool() reattaches
+\t\t\t * safely if the pool already exists.
+\t\t\t */
+\t\t\tif (soc) {
+\t\t\t\tQDF_STATUS __map_st = cdp_flow_pool_map(soc,
+\t\t\t\t\tOL_TXRX_PDEV_ID, adapter->vdev_id);
+\t\t\t\thdd_err("mon_tx: flow_pool_map vdev=%u pdev=%u st=%d",
+\t\t\t\t\tadapter->vdev_id, (unsigned)OL_TXRX_PDEV_ID,
+\t\t\t\t\t__map_st);
+\t\t\t}
 \t\t\tnetif_carrier_on(dev);
 \t\t\tnetif_tx_start_all_queues(dev);
 \t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
@@ -203,6 +215,18 @@ elif "mon_tx: raw_encap" not in src:
 \t\t\t\t\t : QDF_STATUS_E_INVAL;
 \t\t\thdd_err("mon_tx: raw_encap set vdev=%u status=%d",
 \t\t\t\tadapter->vdev_id, raw_status);
+\t\t\t/* V2 flow-control pool is not pre-mapped for monitor vdev.
+\t\t\t * Map it here (process context) so dp_tx_desc_alloc() works.
+\t\t\t * Matches hdd_v2_flow_pool_map(); create_flow_pool() reattaches
+\t\t\t * safely if the pool already exists.
+\t\t\t */
+\t\t\tif (soc) {
+\t\t\t\tQDF_STATUS __map_st = cdp_flow_pool_map(soc,
+\t\t\t\t\tOL_TXRX_PDEV_ID, adapter->vdev_id);
+\t\t\t\thdd_err("mon_tx: flow_pool_map vdev=%u pdev=%u st=%d",
+\t\t\t\t\tadapter->vdev_id, (unsigned)OL_TXRX_PDEV_ID,
+\t\t\t\t\t__map_st);
+\t\t\t}
 \t\t\tnetif_carrier_on(dev);
 \t\t\tnetif_tx_start_all_queues(dev);
 \t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
@@ -213,6 +237,29 @@ elif "mon_tx: raw_encap" not in src:
         print("OK: upgraded __hdd_mon_open with raw_encap in wlan_hdd_main.c")
     else:
         print("WARN: could not upgrade __hdd_mon_open raw_encap (anchor not found)")
+else:
+    # raw_encap exists but flow pool map may be missing (older patch).
+    old_open = """			hdd_err("mon_tx: raw_encap set vdev=%u status=%d",
+				adapter->vdev_id, raw_status);
+			netif_carrier_on(dev);"""
+    new_open = """			hdd_err("mon_tx: raw_encap set vdev=%u status=%d",
+				adapter->vdev_id, raw_status);
+			/* V2 flow-control pool is not pre-mapped for monitor vdev.
+			 * Map it here (process context) so dp_tx_desc_alloc() works.
+			 * Matches hdd_v2_flow_pool_map(); create_flow_pool() reattaches
+			 * safely if the pool already exists.
+			 */
+			if (soc) {
+				QDF_STATUS __map_st = cdp_flow_pool_map(soc,
+					OL_TXRX_PDEV_ID, adapter->vdev_id);
+				hdd_err("mon_tx: flow_pool_map vdev=%u pdev=%u st=%d",
+					adapter->vdev_id, (unsigned)OL_TXRX_PDEV_ID,
+					__map_st);
+			}
+			netif_carrier_on(dev);"""
+    if old_open in src and "flow_pool_map vdev=%u" not in src:
+        src = src.replace(old_open, new_open, 1)
+        print("OK: upgraded __hdd_mon_open with monitor flow_pool_map in wlan_hdd_main.c")
 
 if "cupid_mon_helper_stop();" not in src:
     stop_anchor = "\terrno = hdd_stop_no_trans(net_dev);"
@@ -717,6 +764,19 @@ static void cupid_mon_helper_work(struct work_struct *work)
 					wma_err_rl("mon_helper: bumped MSDU_EXCEPTION_DESC=4096");
 				}
 			}
+			/* V2 flow-control pool is not pre-mapped for monitor vdev.
+			 * Workqueue context: safe to call (may alloc). Reattach is ok.
+			 */
+			{
+				static uint8_t mon_pool_vdev = 0xFF;
+				if (soc && mon_pool_vdev != g_cupid_mon.vdev_id) {
+					QDF_STATUS __map_st = cdp_flow_pool_map(
+						soc, 0, g_cupid_mon.vdev_id);
+					wma_err_rl("mon_helper: flow_pool_map vdev=%u st=%d",
+						   g_cupid_mon.vdev_id, __map_st);
+					mon_pool_vdev = g_cupid_mon.vdev_id;
+				}
+			}
 
 			unsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,
 						       nbuf, &tx_exc) : nbuf;
@@ -1119,6 +1179,41 @@ else:
         wma_src = wma_src.replace(old_hex, new_hex, 1)
         upgraded = True
         print("OK: upgraded helper DP TX with MSDU_EXCEPTION_DESC bump")
+
+
+    old_pool_helper = (
+        "\t\t\t\t\twma_err_rl(\"mon_helper: bumped MSDU_EXCEPTION_DESC=4096\");\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\n"
+        "\t\t\tunsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,\n"
+        "\t\t\t\t\t\t       nbuf, &tx_exc) : nbuf;"
+    )
+    new_pool_helper = (
+        "\t\t\t\t\twma_err_rl(\"mon_helper: bumped MSDU_EXCEPTION_DESC=4096\");\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\t\t\t/* V2 flow-control pool is not pre-mapped for monitor vdev.\n"
+        "\t\t\t * Workqueue context: safe to call (may alloc). Reattach is ok.\n"
+        "\t\t\t */\n"
+        "\t\t\t{\n"
+        "\t\t\t\tstatic uint8_t mon_pool_vdev = 0xFF;\n"
+        "\t\t\t\tif (soc && mon_pool_vdev != g_cupid_mon.vdev_id) {\n"
+        "\t\t\t\t\tQDF_STATUS __map_st = cdp_flow_pool_map(\n"
+        "\t\t\t\t\t\tsoc, 0, g_cupid_mon.vdev_id);\n"
+        "\t\t\t\t\twma_err_rl(\"mon_helper: flow_pool_map vdev=%u st=%d\",\n"
+        "\t\t\t\t\t\t   g_cupid_mon.vdev_id, __map_st);\n"
+        "\t\t\t\t\tmon_pool_vdev = g_cupid_mon.vdev_id;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\n"
+        "\t\t\tunsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,\n"
+        "\t\t\t\t\t\t       nbuf, &tx_exc) : nbuf;"
+    )
+    if old_pool_helper in wma_src and "mon_helper: flow_pool_map vdev=%u st=%d" not in wma_src:
+        wma_src = wma_src.replace(old_pool_helper, new_pool_helper, 1)
+        upgraded = True
+        print("OK: upgraded helper DP TX with monitor flow_pool_map")
 
     if upgraded:
         wma_data_path.write_text(wma_src)
