@@ -317,8 +317,13 @@ if "cupid_mon_helper_stop" not in wma_src:
 static bool mon_helper_enable = false;
 module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
-		 "Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct). "
-		 "Default off: helper-vdev setup is unstable on some cupid FW.");
+		 "Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). "
+		 "Default off: helper-vdev setup was unstable on some cupid FW.");
+
+static uint mon_helper_vdev_type = 2; /* 2=STA (default, safer), 3=AP */
+module_param(mon_helper_vdev_type, uint, 0644);
+MODULE_PARM_DESC(mon_helper_vdev_type,
+		 "Hidden helper vdev type when mon_helper_enable=1: 2=STA(default, safer), 3=AP.");
 
 static bool mon_direct_dp = true;
 module_param(mon_direct_dp, bool, 0644);
@@ -544,9 +549,11 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 	g_cupid_mon.owner_mon_vdev_id = mon_vdev_id;
 
 	create.vdev_id = g_cupid_mon.vdev_id;
-	create.type = WMI_VDEV_TYPE_AP;
+	create.type = (mon_helper_vdev_type == 3) ? WMI_VDEV_TYPE_AP : WMI_VDEV_TYPE_STA;
 	create.nss_2g = 1;
 	create.nss_5g = 1;
+	wma_err("mon_helper: creating helper type=%u vdev=%u mon=%u freq=%u",
+		create.type, g_cupid_mon.vdev_id, mon_vdev_id, chanfreq);
 	status = wmi_unified_vdev_create_send(wma->wmi_handle,
 					      g_cupid_mon.mac_addr, &create);
 	if (QDF_IS_STATUS_ERROR(status))
@@ -556,7 +563,7 @@ static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
 
 	vdev_info.vdev_mac_addr = g_cupid_mon.mac_addr;
 	vdev_info.vdev_id = g_cupid_mon.vdev_id;
-	vdev_info.op_mode = wlan_op_mode_ap;
+	vdev_info.op_mode = (mon_helper_vdev_type == 3) ? wlan_op_mode_ap : wlan_op_mode_sta;
 	vdev_info.subtype = wlan_op_subtype_none;
 	status = cdp_vdev_attach(soc, wlan_objmgr_pdev_get_pdev_id(wma->pdev),
 				 &vdev_info);
@@ -916,6 +923,7 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
         "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
         "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\ttx_exc.is_tx_sniffer = 1;\n"
         "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
         "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
         "\t\t */\n"
@@ -1052,6 +1060,7 @@ else:
             "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
             "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
             "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+            "\t\ttx_exc.is_tx_sniffer = 1;\n"
             "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
             "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
             "\t\t */\n"
@@ -1126,6 +1135,7 @@ else:
     )
     new_exc = (
         "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\ttx_exc.is_tx_sniffer = 1;\n"
         "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
         "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
         "\t\t */\n"
