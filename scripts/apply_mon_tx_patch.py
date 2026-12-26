@@ -163,6 +163,16 @@ if "mon_tx: carrier_on" not in src:
     old_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");"""
     new_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");
 \t\tif (adapter->vdev_id != 0xFF) {
+\t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
+\t\t\tcdp_config_param_type vdev_param = {0};
+\t\t\tQDF_STATUS raw_status;
+\t\t\tvdev_param.cdp_vdev_param_tx_encap = htt_cmn_pkt_type_raw;
+\t\t\traw_status = soc ? cdp_txrx_set_vdev_param(soc, adapter->vdev_id,
+\t\t\t\t\t\t\t\t   CDP_TX_ENCAP_TYPE,
+\t\t\t\t\t\t\t\t   vdev_param)
+\t\t\t\t\t : QDF_STATUS_E_INVAL;
+\t\t\thdd_err("mon_tx: raw_encap set vdev=%u status=%d",
+\t\t\t\tadapter->vdev_id, raw_status);
 \t\t\tnetif_carrier_on(dev);
 \t\t\tnetif_tx_start_all_queues(dev);
 \t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
@@ -174,6 +184,35 @@ if "mon_tx: carrier_on" not in src:
     assert src.count(old_open) == 1, "old_open mismatch in wlan_hdd_main.c"
     src = src.replace(old_open, new_open, 1)
     print("OK: patched __hdd_mon_open in wlan_hdd_main.c")
+elif "mon_tx: raw_encap" not in src:
+    # Upgrade already-patched source tree: inject raw encap before carrier_on.
+    carrier_anchor = """\t\tif (adapter->vdev_id != 0xFF) {
+\t\t\tnetif_carrier_on(dev);
+\t\t\tnetif_tx_start_all_queues(dev);
+\t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
+\t\t\t\tadapter->vdev_id, adapter->device_mode);
+\t\t} else {"""
+    carrier_replace = """\t\tif (adapter->vdev_id != 0xFF) {
+\t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
+\t\t\tcdp_config_param_type vdev_param = {0};
+\t\t\tQDF_STATUS raw_status;
+\t\t\tvdev_param.cdp_vdev_param_tx_encap = htt_cmn_pkt_type_raw;
+\t\t\traw_status = soc ? cdp_txrx_set_vdev_param(soc, adapter->vdev_id,
+\t\t\t\t\t\t\t\t   CDP_TX_ENCAP_TYPE,
+\t\t\t\t\t\t\t\t   vdev_param)
+\t\t\t\t\t : QDF_STATUS_E_INVAL;
+\t\t\thdd_err("mon_tx: raw_encap set vdev=%u status=%d",
+\t\t\t\tadapter->vdev_id, raw_status);
+\t\t\tnetif_carrier_on(dev);
+\t\t\tnetif_tx_start_all_queues(dev);
+\t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
+\t\t\t\tadapter->vdev_id, adapter->device_mode);
+\t\t} else {"""
+    if src.count(carrier_anchor) == 1:
+        src = src.replace(carrier_anchor, carrier_replace, 1)
+        print("OK: upgraded __hdd_mon_open with raw_encap in wlan_hdd_main.c")
+    else:
+        print("WARN: could not upgrade __hdd_mon_open raw_encap (anchor not found)")
 
 if "cupid_mon_helper_stop();" not in src:
     stop_anchor = "\terrno = hdd_stop_no_trans(net_dev);"
@@ -228,10 +267,11 @@ if "cupid_mon_helper_stop" not in wma_src:
 #define CUPID_MON_DESC_SEQ_MASK  0x0FFFU
 #define CUPID_MON_SLOT_COUNT     32U
 
-static bool mon_helper_enable = true;
+static bool mon_helper_enable = false;
 module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
-		 "Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct)");
+		 "Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct). "
+		 "Default off: helper-vdev setup is unstable on some cupid FW.");
 
 static bool mon_direct_dp = true;
 module_param(mon_direct_dp, bool, 0644);
@@ -777,19 +817,65 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);"
     )
     tx_replace = (
-        "\tif (!peer && iface && iface->vdev) {\n"
+        "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
+        "\t\t/* Monitor inject via hidden AP helper (DP/WMI). */\n"
         "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
         "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
-        "\t\tif (mon_helper_enable) {\n"
-        "\t\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
+        "\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
         "\t\t\t\t\t\t\t  mgmt_param.chanfreq,\n"
         "\t\t\t\t\t\t\t  (qdf_nbuf_t)tx_frame);\n"
+        "\t\tif (QDF_IS_STATUS_SUCCESS(status)) {\n"
+        "\t\t\t/* Bypasses mgmt-txrx download-comp machinery. */\n"
+        "\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
+        "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
+        "\t\t\tdownld_comp_required = false;\n"
+        "\t\t}\n"
+        "\t} else if (!peer && iface && iface->vdev && mon_direct_dp) {\n"
+        "\t\t/* Helper off: DP-direct TX on the monitor vdev itself\n"
+        "\t\t * (POCO-style). Avoids helper-vdev setup and avoids the\n"
+        "\t\t * old desc-id-0 mgmt-send path.\n"
+        "\t\t */\n"
+        "\t\tol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);\n"
+        "\t\tstruct cdp_tx_exception_metadata tx_exc = {0};\n"
+        "\t\tqdf_nbuf_t unsent;\n"
+        "\n"
+        "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
+        "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
+        "\t\tqdf_nbuf_set_next((qdf_nbuf_t)tx_frame, NULL);\n"
+        "\t\ttx_exc.peer_id = CDP_INVALID_PEER;\n"
+        "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
+        "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
+        "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
+        "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
+        "\t\t\t\t\t       &tx_exc)\n"
+        "\t\t\t     : (qdf_nbuf_t)tx_frame;\n"
+        "\t\tif (unsent) {\n"
+        "\t\t\t/* common path below frees tx_frame on error */\n"
+        "\t\t\tatomic64_inc(&g_cupid_mon.dp_failed);\n"
+        "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_FAIL vdev=%u freq=%u len=%u fail=%lld\",\n"
+        "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
+        "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_failed));\n"
+        "\t\t\tstatus = QDF_STATUS_E_FAILURE;\n"
         "\t\t} else {\n"
-        "\t\t\tstatus = wma_mgmt_unified_cmd_send(iface->vdev,\n"
-        "\t\t\t\t\t\t\t   (qdf_nbuf_t)tx_frame,\n"
-        "\t\t\t\t\t\t\t   0, &mgmt_param);\n"
+        "\t\t\tatomic64_inc(&g_cupid_mon.dp_submitted);\n"
+        "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_SUB vdev=%u freq=%u len=%u sub=%lld\",\n"
+        "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
+        "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_submitted));\n"
+        "\t\t\t/* Bypasses mgmt-txrx download-comp machinery. */\n"
+        "\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
+        "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
+        "\t\t\tdownld_comp_required = false;\n"
+        "\t\t\tstatus = QDF_STATUS_SUCCESS;\n"
         "\t\t}\n"
         "\t} else {\n"
+        "\t\t/* Helper off + DP off: normal mgmt-txrx path so a descriptor\n"
+        "\t\t * is allocated/tracked and completions resolve correctly\n"
+        "\t\t * (avoids the old desc-id-0 direct WMI mgmt send).\n"
+        "\t\t */\n"
+        "\t\tif (!peer && iface && iface->vdev &&\n"
+        "\t\t    !mgmt_param.chanfreq && iface->ch_freq)\n"
+        "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
         "\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
         "\t\t\t\t\t\t      wma_handle->mac_context,\n"
         "\t\t\t\t\t\t      (qdf_nbuf_t)tx_frame,\n"
@@ -797,8 +883,7 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
         "\t\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
         "\t\t\t\t\t\t      &mgmt_param);\n"
-        "\t\tif (peer)\n"
-        "\t\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
+        "\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
         "\t}"
     )
     assert wma_src.count(tx_anchor) == 1, "tx_anchor mismatch in wma_data.c"
@@ -806,7 +891,137 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
     wma_data_path.write_text(wma_src)
     print("OK: patched wma_data.c (v3 lifecycle + Pure DP + WMI + mon_stats)")
 else:
-    print("INFO: cupid_mon_helper_stop already present in wma_data.c")
+    upgraded = False
+    # Safety: helper-vdev setup crashes on some cupid FW; default off.
+    old_def = (
+        "static bool mon_helper_enable = true;\n"
+        "module_param(mon_helper_enable, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_helper_enable,\n"
+        "\t\t \"Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct)\");"
+    )
+    new_def = (
+        "static bool mon_helper_enable = false;\n"
+        "module_param(mon_helper_enable, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_helper_enable,\n"
+        "\t\t \"Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct). \"\n"
+        "\t\t \"Default off: helper-vdev setup is unstable on some cupid FW.\");"
+    )
+    if old_def in wma_src:
+        wma_src = wma_src.replace(old_def, new_def, 1)
+        upgraded = True
+        print("OK: upgraded mon_helper_enable default to false")
+
+    # Upgrade path: older patched trees had a broken helper-off branch that
+    # called wma_mgmt_unified_cmd_send() directly with desc_id=0 (no mgmt-txrx
+    # descriptor), producing "Mgmt descriptor unavailable for id 0" on every TX.
+    if "mon_tx: DP_DIRECT_SUB" not in wma_src:
+        old_tx = (
+            "\tif (!peer && iface && iface->vdev) {\n"
+            "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
+            "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
+            "\t\tif (mon_helper_enable) {\n"
+            "\t\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
+            "\t\t\t\t\t\t\t  mgmt_param.chanfreq,\n"
+            "\t\t\t\t\t\t\t  (qdf_nbuf_t)tx_frame);\n"
+            "\t\t} else {\n"
+            "\t\t\tstatus = wma_mgmt_unified_cmd_send(iface->vdev,\n"
+            "\t\t\t\t\t\t\t   (qdf_nbuf_t)tx_frame,\n"
+            "\t\t\t\t\t\t\t   0, &mgmt_param);\n"
+            "\t\t}\n"
+            "\t} else {\n"
+            "\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
+            "\t\t\t\t\t\t      wma_handle->mac_context,\n"
+            "\t\t\t\t\t\t      (qdf_nbuf_t)tx_frame,\n"
+            "\t\t\t\t\t\t      NULL,\n"
+            "\t\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
+            "\t\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
+            "\t\t\t\t\t\t      &mgmt_param);\n"
+            "\t\tif (peer)\n"
+            "\t\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
+            "\t}"
+        )
+        new_tx = (
+            "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
+            "\t\t/* Monitor inject via hidden AP helper (DP/WMI). */\n"
+            "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
+            "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
+            "\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
+            "\t\t\t\t\t\t\t  mgmt_param.chanfreq,\n"
+            "\t\t\t\t\t\t\t  (qdf_nbuf_t)tx_frame);\n"
+            "\t\tif (QDF_IS_STATUS_SUCCESS(status)) {\n"
+            "\t\t\t/* Bypasses mgmt-txrx download-comp machinery. */\n"
+            "\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
+            "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
+            "\t\t\tdownld_comp_required = false;\n"
+            "\t\t}\n"
+            "\t} else if (!peer && iface && iface->vdev && mon_direct_dp) {\n"
+            "\t\t/* Helper off: DP-direct TX on the monitor vdev itself\n"
+            "\t\t * (POCO-style). Avoids helper-vdev setup and avoids the\n"
+            "\t\t * old desc-id-0 mgmt-send path.\n"
+            "\t\t */\n"
+            "\t\tol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);\n"
+            "\t\tstruct cdp_tx_exception_metadata tx_exc = {0};\n"
+            "\t\tqdf_nbuf_t unsent;\n"
+            "\n"
+            "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
+            "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
+            "\t\tqdf_nbuf_set_next((qdf_nbuf_t)tx_frame, NULL);\n"
+            "\t\ttx_exc.peer_id = CDP_INVALID_PEER;\n"
+            "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
+            "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
+            "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+            "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
+            "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
+            "\t\t\t\t\t       &tx_exc)\n"
+            "\t\t\t     : (qdf_nbuf_t)tx_frame;\n"
+            "\t\tif (unsent) {\n"
+            "\t\t\t/* common path below frees tx_frame on error */\n"
+            "\t\t\tatomic64_inc(&g_cupid_mon.dp_failed);\n"
+            "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_FAIL vdev=%u freq=%u len=%u fail=%lld\",\n"
+            "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
+            "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_failed));\n"
+            "\t\t\tstatus = QDF_STATUS_E_FAILURE;\n"
+            "\t\t} else {\n"
+            "\t\t\tatomic64_inc(&g_cupid_mon.dp_submitted);\n"
+            "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_SUB vdev=%u freq=%u len=%u sub=%lld\",\n"
+            "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
+            "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_submitted));\n"
+            "\t\t\t/* Bypasses mgmt-txrx download-comp machinery. */\n"
+            "\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
+            "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
+            "\t\t\tdownld_comp_required = false;\n"
+            "\t\t\tstatus = QDF_STATUS_SUCCESS;\n"
+            "\t\t}\n"
+            "\t} else {\n"
+            "\t\t/* Helper off + DP off: normal mgmt-txrx path so a descriptor\n"
+            "\t\t * is allocated/tracked and completions resolve correctly\n"
+            "\t\t * (avoids the old desc-id-0 direct WMI mgmt send).\n"
+            "\t\t */\n"
+            "\t\tif (!peer && iface && iface->vdev &&\n"
+            "\t\t    !mgmt_param.chanfreq && iface->ch_freq)\n"
+            "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
+            "\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
+            "\t\t\t\t\t\t      wma_handle->mac_context,\n"
+            "\t\t\t\t\t\t      (qdf_nbuf_t)tx_frame,\n"
+            "\t\t\t\t\t\t      NULL,\n"
+            "\t\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
+            "\t\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
+            "\t\t\t\t\t\t      &mgmt_param);\n"
+            "\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
+            "\t}"
+        )
+        if old_tx not in wma_src:
+            print("WARN: wma_data.c already patched but tx hook upgrade pattern not found; "
+                  "check manually for desc-id-0 mgmt send path")
+        else:
+            wma_src = wma_src.replace(old_tx, new_tx, 1)
+            upgraded = True
+            print("OK: upgraded wma_data.c tx hook (DP-direct + mgmt-txrx fallback)")
+
+    if upgraded:
+        wma_data_path.write_text(wma_src)
+    elif "mon_tx: DP_DIRECT_SUB" in wma_src:
+        print("INFO: cupid_mon_helper_stop already present in wma_data.c")
 
 # ---------------------------------------------------------------------------
 # 3. Patch wma_mgmt.c (tagged desc_id completion hook)
