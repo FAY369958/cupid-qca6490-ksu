@@ -707,6 +707,16 @@ static void cupid_mon_helper_work(struct work_struct *work)
 			tx_exc.sec_type = CDP_INVALID_SEC_TYPE;
 			tx_exc.is_tx_sniffer = 1;
 			tx_exc.ppdu_cookie = desc_id;
+			/* Default num_msdu_exception_desc may be 0. */
+			{
+				static int mon_exc_limit_done;
+				if (!mon_exc_limit_done && soc) {
+					cdp_soc_set_param(soc,
+						DP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);
+					mon_exc_limit_done = 1;
+					wma_err_rl("mon_helper: bumped MSDU_EXCEPTION_DESC=4096");
+				}
+			}
 
 			unsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,
 						       nbuf, &tx_exc) : nbuf;
@@ -846,6 +856,18 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
         "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
         "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
+        "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
+        "\t\t */\n"
+        "\t\t{\n"
+        "\t\t\tstatic int mon_exc_limit_done;\n"
+        "\t\t\tif (!mon_exc_limit_done && soc) {\n"
+        "\t\t\t\tcdp_soc_set_param(soc,\n"
+        "\t\t\t\t\tDP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);\n"
+        "\t\t\t\tmon_exc_limit_done = 1;\n"
+        "\t\t\t\twma_err_rl(\"mon_tx: bumped MSDU_EXCEPTION_DESC=4096\");\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
         "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
         "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
         "\t\t\t\t\t       &tx_exc)\n"
@@ -970,6 +992,18 @@ else:
             "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
             "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
             "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+            "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
+            "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
+            "\t\t */\n"
+            "\t\t{\n"
+            "\t\t\tstatic int mon_exc_limit_done;\n"
+            "\t\t\tif (!mon_exc_limit_done && soc) {\n"
+            "\t\t\t\tcdp_soc_set_param(soc,\n"
+            "\t\t\t\t\tDP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);\n"
+            "\t\t\t\tmon_exc_limit_done = 1;\n"
+            "\t\t\t\twma_err_rl(\"mon_tx: bumped MSDU_EXCEPTION_DESC=4096\");\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
             "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
             "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
             "\t\t\t\t\t       &tx_exc)\n"
@@ -1017,6 +1051,74 @@ else:
             wma_src = wma_src.replace(old_tx, new_tx, 1)
             upgraded = True
             print("OK: upgraded wma_data.c tx hook (DP-direct + mgmt-txrx fallback)")
+
+    # Upgrade: 950ee06 DP-direct path missed MSDU exception-desc limit bump.
+    # Default num_msdu_exception_desc may be 0, causing cdp_tx_send_exc() to
+    # fail every frame (dp_tx_exception_limit_check). Fresh builds get the bump
+    # via tx_replace/new_tx above; this handles already-patched source trees.
+    # The exact old patterns only exist when the bump is absent.
+    old_exc = (
+        "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
+        "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
+        "\t\t\t\t\t       &tx_exc)\n"
+        "\t\t\t     : (qdf_nbuf_t)tx_frame;"
+    )
+    new_exc = (
+        "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
+        "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
+        "\t\t */\n"
+        "\t\t{\n"
+        "\t\t\tstatic int mon_exc_limit_done;\n"
+        "\t\t\tif (!mon_exc_limit_done && soc) {\n"
+        "\t\t\t\tcdp_soc_set_param(soc,\n"
+        "\t\t\t\t\tDP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);\n"
+        "\t\t\t\tmon_exc_limit_done = 1;\n"
+        "\t\t\t\twma_err_rl(\"mon_tx: bumped MSDU_EXCEPTION_DESC=4096\");\n"
+        "\t\t\t}\n"
+        "\t\t}\n"
+        "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
+        "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
+        "\t\t\t\t\t       &tx_exc)\n"
+        "\t\t\t     : (qdf_nbuf_t)tx_frame;"
+    )
+    if old_exc in wma_src:
+        wma_src = wma_src.replace(old_exc, new_exc, 1)
+        upgraded = True
+        print("OK: upgraded DP-direct TX with MSDU_EXCEPTION_DESC bump")
+
+    # Helper DP path (g_cupid_mon.vdev_id / nbuf / sniffer cookie)
+    old_hex = (
+        "\t\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\t\ttx_exc.is_tx_sniffer = 1;\n"
+        "\t\t\ttx_exc.ppdu_cookie = desc_id;\n"
+        "\n"
+        "\t\t\tunsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,\n"
+        "\t\t\t\t\t\t       nbuf, &tx_exc) : nbuf;"
+    )
+    new_hex = (
+        "\t\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+        "\t\t\ttx_exc.is_tx_sniffer = 1;\n"
+        "\t\t\ttx_exc.ppdu_cookie = desc_id;\n"
+        "\t\t\t/* Default num_msdu_exception_desc may be 0. */\n"
+        "\t\t\t{\n"
+        "\t\t\t\tstatic int mon_exc_limit_done;\n"
+        "\t\t\t\tif (!mon_exc_limit_done && soc) {\n"
+        "\t\t\t\t\tcdp_soc_set_param(soc,\n"
+        "\t\t\t\t\t\tDP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);\n"
+        "\t\t\t\t\tmon_exc_limit_done = 1;\n"
+        "\t\t\t\t\twma_err_rl(\"mon_helper: bumped MSDU_EXCEPTION_DESC=4096\");\n"
+        "\t\t\t\t}\n"
+        "\t\t\t}\n"
+        "\n"
+        "\t\t\tunsent = soc ? cdp_tx_send_exc(soc, g_cupid_mon.vdev_id,\n"
+        "\t\t\t\t\t\t       nbuf, &tx_exc) : nbuf;"
+    )
+    if old_hex in wma_src:
+        wma_src = wma_src.replace(old_hex, new_hex, 1)
+        upgraded = True
+        print("OK: upgraded helper DP TX with MSDU_EXCEPTION_DESC bump")
 
     if upgraded:
         wma_data_path.write_text(wma_src)
