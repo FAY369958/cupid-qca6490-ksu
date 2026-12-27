@@ -1374,10 +1374,10 @@ if "dp_monitor_poll_tx_completions" not in dmain_src:
     )
     assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
     dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
-    proc_guard_anchor = "\t\t\t\twork_done = dp_monitor_process(soc,"
+    proc_guard_anchor = "\tstart_time = qdf_get_log_timestamp();"
     proc_guard_replace = (
-        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
-        "\t\t\t\tdp_intr_id = 0;\n"
+        "\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
+        "\t\tdp_intr_id = 0;\n"
         + proc_guard_anchor
     )
     assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
