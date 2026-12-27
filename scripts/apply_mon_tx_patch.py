@@ -707,8 +707,6 @@ static void cupid_mon_helper_work(struct work_struct *work)
 
 	mutex_lock(&g_cupid_mon.helper_lock);
 	for (;;) {
-		struct wmi_mgmt_params params = {0};
-		struct cupid_mon_slot *slot;
 		uint16_t desc_id;
 
 		spin_lock_irqsave(&g_cupid_mon.lock, flags);
@@ -747,7 +745,6 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		spin_lock_irqsave(&g_cupid_mon.lock, flags);
 		desc_id = CUPID_MON_DESC_TAG |
 			  ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);
-		slot = &g_cupid_mon.slots[desc_id % CUPID_MON_SLOT_COUNT];
 		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 
 		if (mon_direct_dp) {
