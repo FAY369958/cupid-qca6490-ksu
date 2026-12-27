@@ -324,10 +324,11 @@ module_param(mon_helper_vdev_type, uint, 0644);
 MODULE_PARM_DESC(mon_helper_vdev_type,
 		 "Hidden helper vdev type when mon_helper_enable=1: 3=AP(default, OP9P), 2=STA.");
 
-static bool mon_direct_dp = true;
+static bool mon_direct_dp = false;
 module_param(mon_direct_dp, bool, 0644);
 MODULE_PARM_DESC(mon_direct_dp,
-		 "Inject via cdp_tx_send_exc (1=Pure DP default, 0=WMI)");
+		 "When helper is enabled: 1=Pure DP, 0=WMI mgmt. "
+		 "When helper is disabled: 0=mgmt_txrx on monitor vdev (default, proper desc), 1=DP-direct.");
 
 struct cupid_mon_slot {
 	qdf_nbuf_t nbuf;
@@ -1001,7 +1002,9 @@ else:
         upgraded = True
         print("OK: upgraded mon_helper_enable default to true (STA helper)")
 
-    # Also default direct_dp off so helper uses WMI mgmt TX (better OTA chance).
+    # Default direct_dp off: when helper is disabled this selects the
+    # proper mgmt_txrx path on the monitor vdev (descriptor-managed). When
+    # helper is enabled it selects WMI mgmt cmd over Pure DP.
     old_dp_def = (
         "static bool mon_direct_dp = true;\n"
         "module_param(mon_direct_dp, bool, 0644);\n"
@@ -1012,12 +1015,12 @@ else:
         "static bool mon_direct_dp = false;\n"
         "module_param(mon_direct_dp, bool, 0644);\n"
         "MODULE_PARM_DESC(mon_direct_dp,\n"
-        "\t\t \"When helper is enabled: 1=Pure DP (cdp_tx_send_exc), 0=WMI mgmt cmd (default, better for OTA mgmt frames)\");"
+        "\t\t \"When helper enabled: 1=Pure DP, 0=WMI mgmt. When helper disabled: 0=mgmt_txrx on monitor vdev (default), 1=DP-direct.\");"
     )
     if old_dp_def in wma_src:
         wma_src = wma_src.replace(old_dp_def, new_dp_def, 1)
         upgraded = True
-        print("OK: upgraded mon_direct_dp default to false (WMI mgmt)")
+        print("OK: upgraded mon_direct_dp default to false (mgmt_txrx/descriptor path)")
 
     # Upgrade path: older patched trees had a broken helper-off branch that
     # called wma_mgmt_unified_cmd_send() directly with desc_id=0 (no mgmt-txrx
@@ -1372,16 +1375,29 @@ if "dp_monitor_poll_tx_completions" not in dmain_src:
         "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
         "\t\t\t\tdp_intr_id = 0;"
     )
-    assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
-    dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
+    if intr_guard_anchor in dmain_src and "dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx)" not in dmain_src.split("start_time = qdf_get_log_timestamp()")[0][-400:]:
+        assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
+        dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
+
     proc_guard_anchor = "\tstart_time = qdf_get_log_timestamp();"
     proc_guard_replace = (
         "\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
         "\t\tdp_intr_id = 0;\n"
         + proc_guard_anchor
     )
-    assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
-    dmain_src = dmain_src.replace(proc_guard_anchor, proc_guard_replace, 1)
+    if proc_guard_anchor in dmain_src and dmain_src.count("dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx)") < 2:
+        assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
+        dmain_src = dmain_src.replace(proc_guard_anchor, proc_guard_replace, 1)
+
+    # Upgrade: remove the broken work_done-anchored guard from d41df7df
+    broken = (
+        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
+        "\t\t\t\tdp_intr_id = 0;\n"
+        "\t\t\t\twork_done = dp_monitor_process(soc,"
+    )
+    if broken in dmain_src:
+        dmain_src = dmain_src.replace(broken, "\t\t\t\twork_done = dp_monitor_process(soc,", 1)
+        print("OK: removed broken dp_intr_id guard before work_done")
 
     dp_main_path.write_text(dmain_src)
     print("OK: patched dp_main.c (dp_monitor_poll_tx_completions)")
