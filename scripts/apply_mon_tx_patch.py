@@ -314,16 +314,15 @@ if "cupid_mon_helper_stop" not in wma_src:
 #define CUPID_MON_DESC_SEQ_MASK  0x0FFFU
 #define CUPID_MON_SLOT_COUNT     32U
 
-static bool mon_helper_enable = false;
+static bool mon_helper_enable = true;
 module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
-		 "Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). "
-		 "Default off: helper-vdev setup was unstable on some cupid FW.");
+		 "Route peerless monitor TX via hidden helper vdev (1=on default, 0=direct).");
 
-static uint mon_helper_vdev_type = 2; /* 2=STA (default, safer), 3=AP */
+static uint mon_helper_vdev_type = 3; /* 3=AP (OP9P default), 2=STA (Loukious) */
 module_param(mon_helper_vdev_type, uint, 0644);
 MODULE_PARM_DESC(mon_helper_vdev_type,
-		 "Hidden helper vdev type when mon_helper_enable=1: 2=STA(default, safer), 3=AP.");
+		 "Hidden helper vdev type when mon_helper_enable=1: 3=AP(default, OP9P), 2=STA.");
 
 static bool mon_direct_dp = true;
 module_param(mon_direct_dp, bool, 0644);
@@ -1367,6 +1366,22 @@ if "dp_monitor_poll_tx_completions" not in dmain_src:
     )
     assert dmain_src.count(call_anchor) == 1, "call_anchor mismatch in dp_main.c"
     dmain_src = dmain_src.replace(call_anchor, call_replace, 1)
+    intr_guard_anchor = "\t\t\tdp_intr_id = soc->mon_intr_id_lmac_map[lmac_id];"
+    intr_guard_replace = (
+        intr_guard_anchor + "\n"
+        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
+        "\t\t\t\tdp_intr_id = 0;"
+    )
+    assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
+    dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
+    proc_guard_anchor = "\t\t\t\twork_done = dp_monitor_process(soc,"
+    proc_guard_replace = (
+        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
+        "\t\t\t\tdp_intr_id = 0;\n"
+        + proc_guard_anchor
+    )
+    assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
+    dmain_src = dmain_src.replace(proc_guard_anchor, proc_guard_replace, 1)
 
     dp_main_path.write_text(dmain_src)
     print("OK: patched dp_main.c (dp_monitor_poll_tx_completions)")
