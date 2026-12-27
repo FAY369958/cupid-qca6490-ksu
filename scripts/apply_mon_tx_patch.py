@@ -818,6 +818,7 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		params.desc_id = desc_id;
 		params.pdata = qdf_nbuf_data(nbuf);
 		params.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+		params.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
 
 		if (!params.qdf_ctx) {
 			status = QDF_STATUS_E_INVAL;
@@ -923,7 +924,6 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
         "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
         "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
-        "\t\ttx_exc.is_tx_sniffer = 1;\n"
         "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
         "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
         "\t\t */\n"
@@ -984,22 +984,41 @@ else:
     upgraded = False
     # Safety: helper-vdev setup crashes on some cupid FW; default off.
     old_def = (
-        "static bool mon_helper_enable = true;\n"
-        "module_param(mon_helper_enable, bool, 0644);\n"
-        "MODULE_PARM_DESC(mon_helper_enable,\n"
-        "\t\t \"Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct)\");"
-    )
-    new_def = (
         "static bool mon_helper_enable = false;\n"
         "module_param(mon_helper_enable, bool, 0644);\n"
         "MODULE_PARM_DESC(mon_helper_enable,\n"
         "\t\t \"Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct). \"\n"
         "\t\t \"Default off: helper-vdev setup is unstable on some cupid FW.\");"
     )
+    new_def = (
+        "static bool mon_helper_enable = true;\n"
+        "module_param(mon_helper_enable, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_helper_enable,\n"
+        "\t\t \"Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). \"\n"
+        "\t\t \"Default on: STA helper + WMI mgmt TX path for OTA injection.\");"
+    )
     if old_def in wma_src:
         wma_src = wma_src.replace(old_def, new_def, 1)
         upgraded = True
-        print("OK: upgraded mon_helper_enable default to false")
+        print("OK: upgraded mon_helper_enable default to true (STA helper)")
+
+    # Also default direct_dp off so helper uses WMI mgmt TX (better OTA chance).
+    old_dp_def = (
+        "static bool mon_direct_dp = true;\n"
+        "module_param(mon_direct_dp, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_direct_dp,\n"
+        "\t\t \"When helper is enabled: 1=Pure DP (cdp_tx_send_exc), 0=WMI mgmt cmd\");"
+    )
+    new_dp_def = (
+        "static bool mon_direct_dp = false;\n"
+        "module_param(mon_direct_dp, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_direct_dp,\n"
+        "\t\t \"When helper is enabled: 1=Pure DP (cdp_tx_send_exc), 0=WMI mgmt cmd (default, better for OTA mgmt frames)\");"
+    )
+    if old_dp_def in wma_src:
+        wma_src = wma_src.replace(old_dp_def, new_dp_def, 1)
+        upgraded = True
+        print("OK: upgraded mon_direct_dp default to false (WMI mgmt)")
 
     # Upgrade path: older patched trees had a broken helper-off branch that
     # called wma_mgmt_unified_cmd_send() directly with desc_id=0 (no mgmt-txrx
@@ -1060,7 +1079,6 @@ else:
             "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
             "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
             "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
-            "\t\ttx_exc.is_tx_sniffer = 1;\n"
             "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
             "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
             "\t\t */\n"
@@ -1135,7 +1153,6 @@ else:
     )
     new_exc = (
         "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
-        "\t\ttx_exc.is_tx_sniffer = 1;\n"
         "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
         "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
         "\t\t */\n"
