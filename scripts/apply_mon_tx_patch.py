@@ -314,12 +314,12 @@ if "cupid_mon_helper_stop" not in wma_src:
 #define CUPID_MON_DESC_SEQ_MASK  0x0FFFU
 #define CUPID_MON_SLOT_COUNT     32U
 
-static bool mon_helper_enable = true;
+static bool mon_helper_enable = false;
 module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
 		 "Route peerless monitor TX via hidden helper vdev (1=on default, 0=direct).");
 
-static uint mon_helper_vdev_type = 3; /* 3=AP (OP9P default), 2=STA (Loukious) */
+static uint mon_helper_vdev_type = 2; /* 3=AP (OP9P default), 2=STA (Loukious) */
 module_param(mon_helper_vdev_type, uint, 0644);
 MODULE_PARM_DESC(mon_helper_vdev_type,
 		 "Hidden helper vdev type when mon_helper_enable=1: 3=AP(default, OP9P), 2=STA.");
