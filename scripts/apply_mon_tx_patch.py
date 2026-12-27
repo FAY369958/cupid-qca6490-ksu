@@ -327,8 +327,8 @@ MODULE_PARM_DESC(mon_helper_vdev_type,
 static bool mon_direct_dp = false;
 module_param(mon_direct_dp, bool, 0644);
 MODULE_PARM_DESC(mon_direct_dp,
-		 "When helper is enabled: 1=Pure DP, 0=WMI mgmt. "
-		 "When helper is disabled: 0=mgmt_txrx on monitor vdev (default, proper desc), 1=DP-direct.");
+		 "When helper enabled: 1=Pure DP, 0=WMI mgmt. "
+		 "When helper disabled: 0=mgmt descriptor/WMI path (default), 1=DP-direct.");
 
 struct cupid_mon_slot {
 	qdf_nbuf_t nbuf;
@@ -725,13 +725,21 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		if (!nbuf)
 			break;
 
-		if (!wma || !wma->wmi_handle || !mon_helper_enable) {
+		if (!wma || !wma->wmi_handle) {
 			qdf_nbuf_free(nbuf);
 			continue;
 		}
 
+		if (!chanfreq && mon_vdev_id < wma->max_bssid)
+			chanfreq = wma->interfaces[mon_vdev_id].ch_freq;
+		if (!chanfreq) {
+			wma_err_rl("mon_helper: no chanfreq for mon_vdev=%u, dropping frame", mon_vdev_id);
+			qdf_nbuf_free(nbuf);
+			continue;
+		}
 		status = cupid_mon_helper_ensure(wma, mon_vdev_id, chanfreq);
 		if (QDF_IS_STATUS_ERROR(status)) {
+			wma_err_rl("mon_helper: ensure failed st=%d mon_vdev=%u freq=%u", status, mon_vdev_id, chanfreq);
 			qdf_nbuf_free(nbuf);
 			continue;
 		}
@@ -802,46 +810,71 @@ static void cupid_mon_helper_work(struct work_struct *work)
 			continue;
 		}
 
-		spin_lock_irqsave(&g_cupid_mon.lock, flags);
-		if (slot->nbuf) {
-			qdf_nbuf_free(slot->nbuf);
-			slot->nbuf = NULL;
-		}
-		slot->nbuf = nbuf;
-		slot->desc_id = desc_id;
-		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+		/* OTA path: send mgmt frame via hidden helper STA vdev.
+		 * Use WMA 4-arg wma_mgmt_unified_cmd_send() (handles WMI-vs-DP
+		 * mgmt service path). Pass tagged desc_id so the completion hook
+		 * in wma_mgmt.c can free the nbuf/slot.
+		 */
+		{
+			struct wlan_objmgr_vdev *helper_vdev =
+				wma->interfaces[g_cupid_mon.vdev_id].vdev;
+			struct wmi_mgmt_params wmi_p = {0};
+			struct cupid_mon_slot *slot;
+			unsigned long flags2;
+			uint16_t desc_id2;
+			uint16_t frm_len = (uint16_t)qdf_nbuf_len(nbuf);
 
-		params.tx_frame = nbuf;
-		params.frm_len = (uint16_t)qdf_nbuf_len(nbuf);
-		params.vdev_id = g_cupid_mon.vdev_id;
-		params.chanfreq = (uint16_t)chanfreq;
-		params.desc_id = desc_id;
-		params.pdata = qdf_nbuf_data(nbuf);
-		params.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
-		params.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
-
-		if (!params.qdf_ctx) {
-			status = QDF_STATUS_E_INVAL;
-		} else {
-			status = wmi_mgmt_unified_cmd_send(wma->wmi_handle,
-							   &params);
-		}
-		if (QDF_IS_STATUS_ERROR(status)) {
-			spin_lock_irqsave(&g_cupid_mon.lock, flags);
-			if (slot->nbuf == nbuf && slot->desc_id == desc_id) {
-				slot->nbuf = NULL;
-				slot->desc_id = 0;
+			if (!helper_vdev) {
+				wma_err_rl("mon_helper: no helper vdev obj, dropping frame");
+				qdf_nbuf_free(nbuf);
+				continue;
 			}
-			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
-			wma_err_rl("mon_helper: WMI_FAIL=%d vdev=%u freq=%u",
-				   status, params.vdev_id, chanfreq);
-			qdf_nbuf_free(nbuf);
-		} else {
-			atomic64_inc(&g_cupid_mon.wmi_submitted);
-			wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
-				   desc_id, params.vdev_id, chanfreq,
-				   params.frm_len,
-				   atomic64_read(&g_cupid_mon.wmi_submitted));
+
+			spin_lock_irqsave(&g_cupid_mon.lock, flags2);
+			desc_id2 = CUPID_MON_DESC_TAG |
+				   ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);
+			slot = &g_cupid_mon.slots[desc_id2 % CUPID_MON_SLOT_COUNT];
+			if (slot->nbuf) {
+				qdf_nbuf_free(slot->nbuf);
+				slot->nbuf = NULL;
+			}
+			slot->nbuf = nbuf;
+			slot->desc_id = desc_id2;
+			spin_unlock_irqrestore(&g_cupid_mon.lock, flags2);
+
+			wmi_p.tx_frame = nbuf;
+			wmi_p.frm_len = frm_len;
+			wmi_p.vdev_id = g_cupid_mon.vdev_id;
+			wmi_p.chanfreq = (uint16_t)chanfreq;
+			wmi_p.desc_id = desc_id2;
+			wmi_p.pdata = qdf_nbuf_data(nbuf);
+			wmi_p.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+
+			if (!wmi_p.qdf_ctx) {
+				status = QDF_STATUS_E_INVAL;
+			} else {
+				status = wma_mgmt_unified_cmd_send(helper_vdev,
+								   nbuf, desc_id2,
+								   &wmi_p);
+			}
+			if (QDF_IS_STATUS_ERROR(status)) {
+				spin_lock_irqsave(&g_cupid_mon.lock, flags2);
+				if (slot->nbuf == nbuf && slot->desc_id == desc_id2) {
+					slot->nbuf = NULL;
+					slot->desc_id = 0;
+				}
+				spin_unlock_irqrestore(&g_cupid_mon.lock, flags2);
+				wma_err_rl("mon_helper: TX_FAIL st=%d desc=0x%x vdev=%u freq=%u len=%u",
+					   status, desc_id2, g_cupid_mon.vdev_id, chanfreq, frm_len);
+				qdf_nbuf_free(nbuf);
+			} else {
+				atomic64_inc(&g_cupid_mon.wmi_submitted);
+				wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
+					   desc_id2, g_cupid_mon.vdev_id, chanfreq, frm_len,
+					   atomic64_read(&g_cupid_mon.wmi_submitted));
+			}
+			continue;
 		}
 	}
 	mutex_unlock(&g_cupid_mon.helper_lock);
@@ -853,6 +886,8 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
 					   qdf_nbuf_t nbuf)
 {
 	unsigned long flags;
+	/* NOTE: no mon_helper_enable gate here; default monitor TX path uses
+	 * this helper when monitor vdev has no bss peer. */
 
 	if (!READ_ONCE(g_cupid_mon.initialized)) {
 		spin_lock_init(&g_cupid_mon.lock);
@@ -896,23 +931,19 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
     )
     tx_replace = (
         "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
-        "\t\t/* Monitor inject via hidden AP helper (DP/WMI). */\n"
+        "\t\t/* Force helper path (debug/override). */\n"
         "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
         "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
         "\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
         "\t\t\t\t\t\t\t  mgmt_param.chanfreq,\n"
         "\t\t\t\t\t\t\t  (qdf_nbuf_t)tx_frame);\n"
         "\t\tif (QDF_IS_STATUS_SUCCESS(status)) {\n"
-        "\t\t\t/* Bypasses mgmt-txrx download-comp machinery. */\n"
         "\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
         "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
         "\t\t\tdownld_comp_required = false;\n"
         "\t\t}\n"
         "\t} else if (!peer && iface && iface->vdev && mon_direct_dp) {\n"
-        "\t\t/* Helper off: DP-direct TX on the monitor vdev itself\n"
-        "\t\t * (POCO-style). Avoids helper-vdev setup and avoids the\n"
-        "\t\t * old desc-id-0 mgmt-send path.\n"
-        "\t\t */\n"
+        "\t\t/* Debug-only DP-direct TX on monitor vdev. Not default. */\n"
         "\t\tol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);\n"
         "\t\tstruct cdp_tx_exception_metadata tx_exc = {0};\n"
         "\t\tqdf_nbuf_t unsent;\n"
@@ -924,9 +955,6 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
         "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
         "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
-        "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
-        "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
-        "\t\t */\n"
         "\t\t{\n"
         "\t\t\tstatic int mon_exc_limit_done;\n"
         "\t\t\tif (!mon_exc_limit_done && soc) {\n"
@@ -941,7 +969,6 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\t\t\t       &tx_exc)\n"
         "\t\t\t     : (qdf_nbuf_t)tx_frame;\n"
         "\t\tif (unsent) {\n"
-        "\t\t\t/* common path below frees tx_frame on error */\n"
         "\t\t\tatomic64_inc(&g_cupid_mon.dp_failed);\n"
         "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_FAIL vdev=%u freq=%u len=%u fail=%lld\",\n"
         "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
@@ -952,28 +979,52 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_SUB vdev=%u freq=%u len=%u sub=%lld\",\n"
         "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
         "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_submitted));\n"
-        "\t\t\t/* Bypasses mgmt-txrx download-comp machinery. */\n"
         "\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
         "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
         "\t\t\tdownld_comp_required = false;\n"
         "\t\t\tstatus = QDF_STATUS_SUCCESS;\n"
         "\t\t}\n"
         "\t} else {\n"
-        "\t\t/* Helper off + DP off: normal mgmt-txrx path so a descriptor\n"
-        "\t\t * is allocated/tracked and completions resolve correctly\n"
-        "\t\t * (avoids the old desc-id-0 direct WMI mgmt send).\n"
+        "\t\t/* Default path.\n"
+        "\t\t * NEVER pass NULL peer to wlan_mgmt_txrx_mgmt_frame_tx(): it\n"
+        "\t\t * returns E_INVAL (\"peer passed is NULL\") and drops the frame.\n"
+        "\t\t *\n"
+        "\t\t * Peerless monitor mgmt TX (real case): route through hidden\n"
+        "\t\t * STA helper vdev on a workqueue (WMA mgmt send + desc/completion).\n"
         "\t\t */\n"
-        "\t\tif (!peer && iface && iface->vdev &&\n"
-        "\t\t    !mgmt_param.chanfreq && iface->ch_freq)\n"
+        "\t\tif (!mgmt_param.chanfreq && iface && iface->ch_freq)\n"
         "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
-        "\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
+        "\n"
+        "\t\tif (peer) {\n"
+        "\t\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
         "\t\t\t\t\t\t      wma_handle->mac_context,\n"
         "\t\t\t\t\t\t      (qdf_nbuf_t)tx_frame,\n"
         "\t\t\t\t\t\t      NULL,\n"
         "\t\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
         "\t\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
         "\t\t\t\t\t\t      &mgmt_param);\n"
-        "\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
+        "\t\t\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);\n"
+        "\t\t\tpeer = NULL;\n"
+        "\t\t\twma_err_rl(\"mon_tx: MGMT_TXRX peer path vdev=%u freq=%u len=%u st=%d\",\n"
+        "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen, status);\n"
+        "\t\t} else if (iface && iface->vdev) {\n"
+        "\t\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
+        "\t\t\t\t\t\t\t  mgmt_param.chanfreq,\n"
+        "\t\t\t\t\t\t\t  (qdf_nbuf_t)tx_frame);\n"
+        "\t\t\tif (QDF_IS_STATUS_SUCCESS(status)) {\n"
+        "\t\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
+        "\t\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
+        "\t\t\t\tdownld_comp_required = false;\n"
+        "\t\t\t\twma_err_rl(\"mon_tx: queued to helper (no peer) vdev=%u freq=%u len=%u\",\n"
+        "\t\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen);\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\twma_err_rl(\"mon_tx: helper enqueue failed vdev=%u st=%d\",\n"
+        "\t\t\t\t\t   vdev_id, status);\n"
+        "\t\t\t}\n"
+        "\t\t} else {\n"
+        "\t\t\tstatus = QDF_STATUS_E_INVAL;\n"
+        "\t\t\twma_err_rl(\"mon_tx: no vdev for monitor mgmt tx (vdev=%u)\", vdev_id);\n"
+        "\t\t}\n"
         "\t}"
     )
     assert wma_src.count(tx_anchor) == 1, "tx_anchor mismatch in wma_data.c"
@@ -1003,8 +1054,8 @@ else:
         print("OK: upgraded mon_helper_enable default to true (STA helper)")
 
     # Default direct_dp off: when helper is disabled this selects the
-    # proper mgmt_txrx path on the monitor vdev (descriptor-managed). When
-    # helper is enabled it selects WMI mgmt cmd over Pure DP.
+    # mgmt descriptor/WMI path (not raw DP-direct). When helper is
+    # enabled it selects WMI mgmt cmd over Pure DP.
     old_dp_def = (
         "static bool mon_direct_dp = true;\n"
         "module_param(mon_direct_dp, bool, 0644);\n"
@@ -1015,12 +1066,12 @@ else:
         "static bool mon_direct_dp = false;\n"
         "module_param(mon_direct_dp, bool, 0644);\n"
         "MODULE_PARM_DESC(mon_direct_dp,\n"
-        "\t\t \"When helper enabled: 1=Pure DP, 0=WMI mgmt. When helper disabled: 0=mgmt_txrx on monitor vdev (default), 1=DP-direct.\");"
+        "\t\t \"When helper enabled: 1=Pure DP, 0=WMI mgmt. When helper disabled: 0=mgmt descriptor/WMI path (default), 1=DP-direct.\");"
     )
     if old_dp_def in wma_src:
         wma_src = wma_src.replace(old_dp_def, new_dp_def, 1)
         upgraded = True
-        print("OK: upgraded mon_direct_dp default to false (mgmt_txrx/descriptor path)")
+        print("OK: upgraded mon_direct_dp default to false (mgmt descriptor/WMI path)")
 
     # Upgrade path: older patched trees had a broken helper-off branch that
     # called wma_mgmt_unified_cmd_send() directly with desc_id=0 (no mgmt-txrx
@@ -1375,9 +1426,10 @@ if "dp_monitor_poll_tx_completions" not in dmain_src:
         "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
         "\t\t\t\tdp_intr_id = 0;"
     )
-    if intr_guard_anchor in dmain_src and "dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx)" not in dmain_src.split("start_time = qdf_get_log_timestamp()")[0][-400:]:
-        assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
-        dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
+    if "if (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))" not in dmain_src.split("start_time = qdf_get_log_timestamp()")[0][-400:]:
+        if intr_guard_anchor in dmain_src:
+            assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
+            dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
 
     proc_guard_anchor = "\tstart_time = qdf_get_log_timestamp();"
     proc_guard_replace = (
@@ -1385,7 +1437,7 @@ if "dp_monitor_poll_tx_completions" not in dmain_src:
         "\t\tdp_intr_id = 0;\n"
         + proc_guard_anchor
     )
-    if proc_guard_anchor in dmain_src and dmain_src.count("dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx)") < 2:
+    if proc_guard_anchor in dmain_src and "\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n\t\tdp_intr_id = 0;\n\tstart_time = qdf_get_log_timestamp();" not in dmain_src:
         assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
         dmain_src = dmain_src.replace(proc_guard_anchor, proc_guard_replace, 1)
 
