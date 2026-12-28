@@ -58,7 +58,6 @@ static struct hdd_adapter *g_cupid_inject_adapter;
 uint8_t g_cupid_inject_tx_vdev = 0xFF; /* visible to WMA (same module) */
 static DEFINE_MUTEX(g_cupid_inject_lock);
 static uint8_t g_cupid_inject_mac_nonce;
-static bool cupid_mon_inject_enable;
 module_param_named(mon_inject_enable, cupid_mon_inject_enable, bool, 0644);
 MODULE_PARM_DESC(mon_inject_enable,
 		 "Create hidden STA inject vdev for monitor mgmt TX (0=off default, 1=on). "
@@ -296,6 +295,15 @@ else:
 
 # ex18a: forward decls for inject-vdev helpers (defs emitted near mon ops).
 
+
+# Upgrade: old decl block may miss cupid_mon_inject_enable forward decl.
+if "/* cupid ex18a forward decls" in src and "static bool cupid_mon_inject_enable;" not in src.split("/* cupid ex18a forward decls",1)[1].split("struct hdd_adapter *hdd_open_adapter")[0]:
+    src = src.replace(
+        "/* cupid ex18a forward decls (defs placed near mon ops) */\n",
+        "/* cupid ex18a forward decls (defs placed near mon ops) */\n"
+        "static bool cupid_mon_inject_enable;\n",
+        1)
+    print("OK: added missing cupid_mon_inject_enable forward decl")
 # Upgrade: old decl block may miss hdd_open_adapter forward decl.
 if "/* cupid ex18a forward decls" in src and "struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx," not in src.split("/* cupid ex18a forward decls",1)[1].split("static int cupid_mon_ensure_inject_vdev")[0]:
     src = src.replace(
@@ -326,6 +334,7 @@ if "/* cupid ex18a forward decls" not in src:
                 print("WARN: could not add linux/mutex.h include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
+static bool cupid_mon_inject_enable;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
 				     const char *iface_name,
