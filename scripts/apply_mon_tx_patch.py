@@ -53,15 +53,21 @@ if "hdd_mon_hard_start_xmit" not in src:
  * Monitor-type vdev mgmt TX can be accepted by driver but dropped by FW.
  * Create a real STA adapter via HDD adapter path (NOT raw WMI hand-roll)
  * and route monitor mgmt TX through it.
+ *
+ * R2: creation is async (workqueue) so mon_open never blocks. Default OFF.
  */
 static struct hdd_adapter *g_cupid_inject_adapter;
+static struct hdd_adapter *g_cupid_inject_mon_adapter;
 uint8_t g_cupid_inject_tx_vdev = 0xFF; /* visible to WMA (same module) */
 static DEFINE_MUTEX(g_cupid_inject_lock);
 static uint8_t g_cupid_inject_mac_nonce;
+static bool g_cupid_inject_want;
+static void cupid_mon_inject_work_fn(struct work_struct *work);
+static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
 module_param_named(mon_inject_enable, cupid_mon_inject_enable, bool, 0644);
 MODULE_PARM_DESC(mon_inject_enable,
 		 "Create hidden STA inject vdev for monitor mgmt TX (0=off default, 1=on). "
-		 "Experimental: may hang/fail on some FW; enable only for debug.");
+		 "Experimental/debug only: async create; may fail on some FW.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -79,6 +85,7 @@ static void cupid_mon_clear_inject_adapter(void)
 	 * normal monitor down/up cycles. Only disable TX routing.
 	 * After SSR use cupid_mon_forget_inject_adapter() before revive.
 	 */
+	g_cupid_inject_want = false;
 	g_cupid_inject_tx_vdev = 0xFF;
 	mutex_unlock(&g_cupid_inject_lock);
 }
@@ -86,10 +93,25 @@ static void cupid_mon_clear_inject_adapter(void)
 static void cupid_mon_forget_inject_adapter(void)
 {
 	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_want = false;
 	g_cupid_inject_adapter = NULL;
+	g_cupid_inject_mon_adapter = NULL;
 	g_cupid_inject_tx_vdev = 0xFF;
 	g_cupid_inject_mac_nonce++;
 	mutex_unlock(&g_cupid_inject_lock);
+}
+
+static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
+{
+	if (!cupid_mon_inject_enable || !mon_adapter)
+		return;
+	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_mon_adapter = mon_adapter;
+	g_cupid_inject_want = true;
+	mutex_unlock(&g_cupid_inject_lock);
+	schedule_work(&g_cupid_inject_work);
+	hdd_err_rl("cupid_inject: scheduled async create mon_vdev=%u",
+		   mon_adapter->vdev_id);
 }
 
 static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
@@ -110,6 +132,10 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 		return -EINVAL;
 
 	mutex_lock(&g_cupid_inject_lock);
+	if (!g_cupid_inject_want) {
+		mutex_unlock(&g_cupid_inject_lock);
+		return -EAGAIN;
+	}
 	if (g_cupid_inject_adapter &&
 	    g_cupid_inject_adapter->magic == WLAN_HDD_ADAPTER_MAGIC &&
 	    g_cupid_inject_adapter->vdev_id != 0xFF &&
@@ -128,7 +154,7 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 		return -EIO;
 	}
 	qdf_mem_copy(mac, base_mac, QDF_MAC_ADDR_SIZE);
-	/* locally-administered unique MAC (avoid collision) */
+	/* locally-administered unique MAC (avoid collision with real STA). */
 	mac[0] = (mac[0] | 0x02) & 0xFE;
 	mac[5] ^= 0x5A;
 	if (mon_adapter->mac_addr.bytes[0] || mon_adapter->mac_addr.bytes[5]) {
@@ -141,6 +167,9 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	}
 	mac[4] ^= g_cupid_inject_mac_nonce;
 
+	/* Process-context workqueue, not ndo_open/RTNL callback. Use normal
+	 * rtnl_held=false path so register_netdev() handles RTNL itself.
+	 */
 	inj = hdd_open_adapter(hdd_ctx, QDF_STA_MODE, "cupidinj%d", mac,
 			       NET_NAME_UNKNOWN, false, &params);
 	if (!inj) {
@@ -152,10 +181,26 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	if (ret) {
 		hdd_err_rl("cupid_inject: hdd_start_adapter failed ret=%d vdev=%u",
 			   ret, inj->vdev_id);
+		/* Opened but start failed: keep pointer for debug; do not route TX. */
+		mutex_lock(&g_cupid_inject_lock);
+		g_cupid_inject_adapter = inj;
+		g_cupid_inject_tx_vdev = 0xFF;
+		mutex_unlock(&g_cupid_inject_lock);
 		return ret;
 	}
 
 	mutex_lock(&g_cupid_inject_lock);
+	if (!g_cupid_inject_want || !cupid_mon_inject_enable) {
+		/* Monitor went down while we were creating. Keep adapter but do
+		 * not route TX; next up can reuse or SSR can revive.
+		 */
+		g_cupid_inject_adapter = inj;
+		g_cupid_inject_tx_vdev = 0xFF;
+		mutex_unlock(&g_cupid_inject_lock);
+		hdd_err_rl("cupid_inject: created but no longer wanted vdev_id=%u",
+			   inj->vdev_id);
+		return -ECANCELED;
+	}
 	g_cupid_inject_adapter = inj;
 	g_cupid_inject_tx_vdev = inj->vdev_id;
 	mutex_unlock(&g_cupid_inject_lock);
@@ -164,6 +209,25 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	return 0;
 }
 
+static void cupid_mon_inject_work_fn(struct work_struct *work)
+{
+	struct hdd_adapter *mon;
+	int ret;
+
+	if (!cupid_mon_inject_enable)
+		return;
+	mutex_lock(&g_cupid_inject_lock);
+	mon = g_cupid_inject_mon_adapter;
+	if (!g_cupid_inject_want || !mon) {
+		mutex_unlock(&g_cupid_inject_lock);
+		return;
+	}
+	mutex_unlock(&g_cupid_inject_lock);
+
+	ret = cupid_mon_ensure_inject_vdev(mon);
+	hdd_err_rl("cupid_inject: async ensure ret=%d inj_vdev=%u",
+		   ret, cupid_mon_get_inject_vdev_id());
+}
 static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 					      struct net_device *net_dev)
 {
@@ -304,6 +368,21 @@ if "/* cupid ex18a forward decls" in src and "static bool cupid_mon_inject_enabl
         "static bool cupid_mon_inject_enable;\n",
         1)
     print("OK: added missing cupid_mon_inject_enable forward decl")
+# Ensure workqueue include present for async inject.
+if "#include <linux/workqueue.h>" not in src:
+    inc_anchor = '#include <linux/etherdevice.h>'
+    if inc_anchor in src:
+        src = src.replace(inc_anchor, inc_anchor + '\n#include <linux/workqueue.h>', 1)
+        print("OK: added linux/workqueue.h include to wlan_hdd_main.c")
+
+# Upgrade: old decl block may miss cupid_mon_schedule_inject forward decl.
+if "/* cupid ex18a forward decls" in src and "static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);" not in src.split("/* cupid ex18a forward decls",1)[1].split("static uint8_t cupid_mon_get_inject_vdev_id")[0]:
+    src = src.replace(
+        "static uint8_t cupid_mon_get_inject_vdev_id(void);",
+        "static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);\nstatic uint8_t cupid_mon_get_inject_vdev_id(void);",
+        1)
+    print("OK: added missing cupid_mon_schedule_inject forward decl")
+
 # Upgrade: old decl block may miss hdd_open_adapter forward decl.
 if "/* cupid ex18a forward decls" in src and "struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx," not in src.split("/* cupid ex18a forward decls",1)[1].split("static int cupid_mon_ensure_inject_vdev")[0]:
     src = src.replace(
@@ -319,19 +398,20 @@ if "/* cupid ex18a forward decls" in src and "struct hdd_adapter *hdd_open_adapt
         1)
     print("OK: added missing hdd_open_adapter forward decl to cupid inject decls")
 if "/* cupid ex18a forward decls" not in src:
-    # Ensure mutex API is available (DEFINE_MUTEX/mutex_lock).
-    if "#include <linux/mutex.h>" not in src:
-        inc_anchor = '#include <linux/etherdevice.h>'
-        if inc_anchor in src:
-            src = src.replace(inc_anchor, inc_anchor + '\n#include <linux/mutex.h>', 1)
-            print("OK: added linux/mutex.h include to wlan_hdd_main.c")
-        else:
-            inc_anchor2 = '#include <linux/kernel.h>'
-            if inc_anchor2 in src:
-                src = src.replace(inc_anchor2, inc_anchor2 + '\n#include <linux/mutex.h>', 1)
-                print("OK: added linux/mutex.h include to wlan_hdd_main.c (fallback)")
+    # Ensure mutex/workqueue APIs are available.
+    for inc in ['#include <linux/mutex.h>', '#include <linux/workqueue.h>']:
+        if inc not in src:
+            inc_anchor = '#include <linux/etherdevice.h>'
+            if inc_anchor in src:
+                src = src.replace(inc_anchor, inc_anchor + '\n' + inc, 1)
+                print(f"OK: added {inc} include to wlan_hdd_main.c")
             else:
-                print("WARN: could not add linux/mutex.h include to wlan_hdd_main.c")
+                inc_anchor2 = '#include <linux/kernel.h>'
+                if inc_anchor2 in src:
+                    src = src.replace(inc_anchor2, inc_anchor2 + '\n' + inc, 1)
+                    print(f"OK: added {inc} include to wlan_hdd_main.c (fallback)")
+                else:
+                    print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
 static bool cupid_mon_inject_enable;
@@ -343,6 +423,7 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     bool rtnl_held,
 				     struct hdd_adapter_create_param *params);
 static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter);
+static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);
 static uint8_t cupid_mon_get_inject_vdev_id(void);
 static void cupid_mon_clear_inject_adapter(void);
 static void cupid_mon_forget_inject_adapter(void);
@@ -364,10 +445,9 @@ if "mon_tx: carrier_on" not in src:
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
 		if (cupid_mon_inject_enable) {
-			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
-				   __inj_ret, adapter->vdev_id,
-				   cupid_mon_get_inject_vdev_id());
+			cupid_mon_schedule_inject(adapter);
+			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
+				   adapter->vdev_id);
 		} else {
 			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
 				   adapter->vdev_id);
@@ -416,10 +496,9 @@ elif "cupid_inject: ensure_inject_vdev" not in src:
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
 		if (cupid_mon_inject_enable) {
-			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
-				   __inj_ret, adapter->vdev_id,
-				   cupid_mon_get_inject_vdev_id());
+			cupid_mon_schedule_inject(adapter);
+			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
+				   adapter->vdev_id);
 		} else {
 			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
 				   adapter->vdev_id);
@@ -503,7 +582,10 @@ else:
         print("OK: upgraded __hdd_mon_open with monitor flow_pool_map in wlan_hdd_main.c")
 
 # ex18a: if source already has carrier_on but not inject hook, add it.
-if "mon_tx: carrier_on" in src and "cupid_inject: ensure_inject_vdev" not in src:
+if ("mon_tx: carrier_on" in src and
+    "cupid_inject: ensure_inject_vdev" not in src and
+    "cupid_inject: enabled, async create scheduled" not in src and
+    "cupid_mon_schedule_inject(adapter);" not in src):
     inj_anchor = """		hdd_err("hdd_wlan_start_modules() successful !");
 		if (adapter->vdev_id != 0xFF) {"""
     inj_replace = """		hdd_err("hdd_wlan_start_modules() successful !");
@@ -512,10 +594,9 @@ if "mon_tx: carrier_on" in src and "cupid_inject: ensure_inject_vdev" not in src
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
 		if (cupid_mon_inject_enable) {
-			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
-				   __inj_ret, adapter->vdev_id,
-				   cupid_mon_get_inject_vdev_id());
+			cupid_mon_schedule_inject(adapter);
+			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
+				   adapter->vdev_id);
 		} else {
 			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
 				   adapter->vdev_id);
@@ -524,6 +605,8 @@ if "mon_tx: carrier_on" in src and "cupid_inject: ensure_inject_vdev" not in src
     if inj_anchor in src:
         src = src.replace(inj_anchor, inj_replace, 1)
         print("OK: upgraded existing __hdd_mon_open with ex18a inject ensure hook")
+    elif "cupid_mon_schedule_inject(adapter);" in src:
+        print("OK: ex18a async inject hook already present in __hdd_mon_open")
     else:
         print("WARN: could not add ex18a inject hook to existing mon_open")
 
@@ -606,18 +689,15 @@ if "cupid_inject: SSR revive" not in src:
 
 				hdd_map_monitor_interface_vdev(sta_adapter);
 				/* ex18a: best-effort inject-vdev revival after SSR.
-				 * FW state is gone after SSR; forget stale host cache so
-				 * ensure_inject_vdev() recreates. Old adapter may leak
-				 * (rare SSR path) but avoids stale-vdev TX.
+				 * FW state is gone after SSR; forget stale host cache and
+				 * schedule async recreate. Old adapter may leak (SSR path)
+				 * but avoids stale-vdev TX and avoids blocking.
 				 */
 				if (cupid_mon_inject_enable) {
 					cupid_mon_forget_inject_adapter();
-					{
-						int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-						hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
-							   __inj_ret, adapter->vdev_id,
-							   cupid_mon_get_inject_vdev_id());
-					}
+					cupid_mon_schedule_inject(adapter);
+					hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
+						   adapter->vdev_id);
 				}
 				break;
 			}
@@ -628,18 +708,15 @@ if "cupid_inject: SSR revive" not in src:
 					adapter, adapter->mon_chan_freq,
 					adapter->mon_bandwidth);
 			/* ex18a: best-effort inject-vdev revival after SSR.
-			 * FW state is gone after SSR; forget stale host cache so
-			 * ensure_inject_vdev() recreates. Old adapter may leak
-			 * (rare SSR path) but avoids stale-vdev TX.
+			 * FW state is gone after SSR; forget stale host cache and
+			 * schedule async recreate. Old adapter may leak (SSR path)
+			 * but avoids stale-vdev TX and avoids blocking.
 			 */
 			if (cupid_mon_inject_enable) {
 				cupid_mon_forget_inject_adapter();
-				{
-					int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-					hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
-						   __inj_ret, adapter->vdev_id,
-						   cupid_mon_get_inject_vdev_id());
-				}
+				cupid_mon_schedule_inject(adapter);
+				hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
+					   adapter->vdev_id);
 			}
 			break;"""
     if ssr_old in src:
@@ -661,16 +738,14 @@ if "cupid_inject: SSR revive" not in src:
 					adapter, adapter->mon_chan_freq,
 					adapter->mon_bandwidth);
 			/* ex18a: best-effort inject-vdev revival after SSR.
-			 * FW state is gone after SSR; forget stale host cache so
-			 * ensure_inject_vdev() recreates. Old adapter may leak
-			 * (rare SSR path) but avoids stale-vdev TX.
+			 * FW state is gone after SSR; forget stale host cache and
+			 * schedule async recreate. Old adapter may leak (SSR path).
 			 */
-			cupid_mon_forget_inject_adapter();
-			{
-				int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-				hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
-					   __inj_ret, adapter->vdev_id,
-					   cupid_mon_get_inject_vdev_id());
+			if (cupid_mon_inject_enable) {
+				cupid_mon_forget_inject_adapter();
+				cupid_mon_schedule_inject(adapter);
+				hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
+					   adapter->vdev_id);
 			}
 			break;"""
         if ssr_old2 in src:
