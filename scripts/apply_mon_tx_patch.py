@@ -143,7 +143,7 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	mac[4] ^= g_cupid_inject_mac_nonce;
 
 	inj = hdd_open_adapter(hdd_ctx, QDF_STA_MODE, "cupidinj%d", mac,
-			       NET_NAME_ENUM, false, &params);
+			       NET_NAME_UNKNOWN, false, &params);
 	if (!inj) {
 		hdd_err_rl("cupid_inject: hdd_open_adapter failed");
 		return -EIO;
@@ -295,6 +295,21 @@ else:
     print("INFO: hdd_mon_hard_start_xmit already present in wlan_hdd_main.c")
 
 # ex18a: forward decls for inject-vdev helpers (defs emitted near mon ops).
+
+# Upgrade: old decl block may miss hdd_open_adapter forward decl.
+if "/* cupid ex18a forward decls" in src and "struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx," not in src.split("/* cupid ex18a forward decls",1)[1].split("static int cupid_mon_ensure_inject_vdev")[0]:
+    src = src.replace(
+        "/* cupid ex18a forward decls (defs placed near mon ops) */\n",
+        "/* cupid ex18a forward decls (defs placed near mon ops) */\n"
+        "struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,\n"
+        "\t\t\t\t     uint8_t session_type,\n"
+        "\t\t\t\t     const char *iface_name,\n"
+        "\t\t\t\t     tSirMacAddr mac_addr,\n"
+        "\t\t\t\t     unsigned char name_assign_type,\n"
+        "\t\t\t\t     bool rtnl_held,\n"
+        "\t\t\t\t     struct hdd_adapter_create_param *params);\n",
+        1)
+    print("OK: added missing hdd_open_adapter forward decl to cupid inject decls")
 if "/* cupid ex18a forward decls" not in src:
     # Ensure mutex API is available (DEFINE_MUTEX/mutex_lock).
     if "#include <linux/mutex.h>" not in src:
@@ -311,6 +326,13 @@ if "/* cupid ex18a forward decls" not in src:
                 print("WARN: could not add linux/mutex.h include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
+struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
+				     uint8_t session_type,
+				     const char *iface_name,
+				     tSirMacAddr mac_addr,
+				     unsigned char name_assign_type,
+				     bool rtnl_held,
+				     struct hdd_adapter_create_param *params);
 static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter);
 static uint8_t cupid_mon_get_inject_vdev_id(void);
 static void cupid_mon_clear_inject_adapter(void);
