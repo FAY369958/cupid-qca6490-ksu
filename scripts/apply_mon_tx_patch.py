@@ -49,109 +49,237 @@ if "hdd_mon_hard_start_xmit" not in src:
 \t.ndo_stop = hdd_stop,
 \t.ndo_get_stats = hdd_get_stats,
 };"""
-    ops_replacement = """static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
-\t\t\t\t\t      struct net_device *net_dev)
+    ops_replacement = """/* cupid: hidden non-monitor injection vdev (ex18a-style).
+ * Monitor-type vdev mgmt TX can be accepted by driver but dropped by FW.
+ * Create a real STA adapter via HDD adapter path (NOT raw WMI hand-roll)
+ * and route monitor mgmt TX through it.
+ */
+static struct hdd_adapter *g_cupid_inject_adapter;
+uint8_t g_cupid_inject_tx_vdev = 0xFF; /* visible to WMA (same module) */
+static DEFINE_MUTEX(g_cupid_inject_lock);
+static uint8_t g_cupid_inject_mac_nonce;
+
+static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
-\tstruct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(net_dev);
-\tuint8_t *buf = NULL;
-\tvoid *pkt = NULL;
-\tvoid *wma_ctx;
-\tuint16_t frm_len;
-\tuint16_t rtap_len = 0;
-\tuint8_t *frame_ptr;
-\tQDF_STATUS status;
+	uint8_t id;
+	mutex_lock(&g_cupid_inject_lock);
+	id = g_cupid_inject_tx_vdev;
+	mutex_unlock(&g_cupid_inject_lock);
+	return id;
+}
 
-\tif (!skb || !adapter) {
-\t\tif (skb)
-\t\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
-\tif (skb_linearize(skb)) {
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
-\tif (skb->len < 24) {
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
-\t/* Ignore non-radiotap kernel traffic on monitor interface */
-\tif (skb->len < 8 || skb->data[0] != 0 || skb->data[1] != 0) {
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
-\trtap_len = skb->data[2] | (skb->data[3] << 8);
-\tif (rtap_len < 8 || rtap_len >= skb->len) {
-\t\thdd_err_rl("%s: drop: bad rtap_len=%u skb->len=%u",
-\t\t\t   __func__, rtap_len, skb->len);
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
-\tif (adapter->vdev_id == 0xFF) {
-\t\thdd_err_rl("%s: drop: invalid vdev_id=255", __func__);
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
+static void cupid_mon_clear_inject_adapter(void)
+{
+	mutex_lock(&g_cupid_inject_lock);
+	/* Keep adapter pointer to avoid leaking STA vdevs/netdevs across
+	 * normal monitor down/up cycles. Only disable TX routing.
+	 * After SSR use cupid_mon_forget_inject_adapter() before revive.
+	 */
+	g_cupid_inject_tx_vdev = 0xFF;
+	mutex_unlock(&g_cupid_inject_lock);
+}
 
-\tframe_ptr = skb->data + rtap_len;
-\tfrm_len = (uint16_t)(skb->len - rtap_len);
-\tif (frm_len < 24 || frm_len > 2352) {
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
+static void cupid_mon_forget_inject_adapter(void)
+{
+	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_adapter = NULL;
+	g_cupid_inject_tx_vdev = 0xFF;
+	g_cupid_inject_mac_nonce++;
+	mutex_unlock(&g_cupid_inject_lock);
+}
 
-\twma_ctx = __cds_get_context(QDF_MODULE_ID_WMA, __func__);
-\tif (!wma_ctx) {
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
+static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
+{
+	struct hdd_context *hdd_ctx;
+	struct hdd_adapter *inj = NULL;
+	struct hdd_adapter_create_param params = {0};
+	uint8_t mac[QDF_MAC_ADDR_SIZE];
+	uint8_t *base_mac;
+	int ret;
 
-\tstatus = cds_packet_alloc(frm_len, (void **)&buf, &pkt);
-\tif (!QDF_IS_STATUS_SUCCESS(status) || !buf || !pkt) {
-\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
+	if (!mon_adapter)
+		return -EINVAL;
+	hdd_ctx = WLAN_HDD_GET_CTX(mon_adapter);
+	if (!hdd_ctx)
+		return -EINVAL;
 
-\tqdf_mem_copy(buf, frame_ptr, frm_len);
-\tkfree_skb(skb);
+	mutex_lock(&g_cupid_inject_lock);
+	if (g_cupid_inject_adapter &&
+	    g_cupid_inject_adapter->magic == WLAN_HDD_ADAPTER_MAGIC &&
+	    g_cupid_inject_adapter->vdev_id != 0xFF &&
+	    test_bit(SME_SESSION_OPENED, &g_cupid_inject_adapter->event_flags)) {
+		g_cupid_inject_tx_vdev = g_cupid_inject_adapter->vdev_id;
+		mutex_unlock(&g_cupid_inject_lock);
+		return 0;
+	}
+	g_cupid_inject_adapter = NULL;
+	g_cupid_inject_tx_vdev = 0xFF;
+	mutex_unlock(&g_cupid_inject_lock);
 
-\tstatus = wma_tx_packet(wma_ctx, pkt, frm_len,
-\t\t\t       TXRX_FRM_802_11_MGMT, ANI_TXDIR_TODS,
-\t\t\t       0, NULL, buf, NULL, NULL,
-\t\t\t       0, adapter->vdev_id, false, 0,
-\t\t\t       0, 0);
-\thdd_err_rl("%s: mon_tx status=%d frm_len=%u rtap=%u vdev=%u mode=%d",
-\t\t   __func__, status, frm_len, rtap_len,
-\t\t   adapter->vdev_id, adapter->device_mode);
+	base_mac = wlan_hdd_get_intf_addr(hdd_ctx, QDF_STA_MODE);
+	if (!base_mac) {
+		hdd_err_rl("cupid_inject: no STA mac available");
+		return -EIO;
+	}
+	qdf_mem_copy(mac, base_mac, QDF_MAC_ADDR_SIZE);
+	/* locally-administered unique MAC (avoid collision) */
+	mac[0] = (mac[0] | 0x02) & 0xFE;
+	mac[5] ^= 0x5A;
+	if (mon_adapter->mac_addr.bytes[0] || mon_adapter->mac_addr.bytes[5]) {
+		mac[0] = (mon_adapter->mac_addr.bytes[0] | 0x02) & 0xFE;
+		mac[1] = mon_adapter->mac_addr.bytes[1];
+		mac[2] = mon_adapter->mac_addr.bytes[2];
+		mac[3] = mon_adapter->mac_addr.bytes[3];
+		mac[4] = mon_adapter->mac_addr.bytes[4];
+		mac[5] = mon_adapter->mac_addr.bytes[5] ^ 0x5A;
+	}
+	mac[4] ^= g_cupid_inject_mac_nonce;
 
-\treturn NETDEV_TX_OK;
+	inj = hdd_open_adapter(hdd_ctx, QDF_STA_MODE, "cupidinj%d", mac,
+			       NET_NAME_ENUM, false, &params);
+	if (!inj) {
+		hdd_err_rl("cupid_inject: hdd_open_adapter failed");
+		return -EIO;
+	}
+
+	ret = hdd_start_adapter(inj);
+	if (ret) {
+		hdd_err_rl("cupid_inject: hdd_start_adapter failed ret=%d vdev=%u",
+			   ret, inj->vdev_id);
+		return ret;
+	}
+
+	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_adapter = inj;
+	g_cupid_inject_tx_vdev = inj->vdev_id;
+	mutex_unlock(&g_cupid_inject_lock);
+	hdd_err_rl("cupid_inject: hidden STA vdev ready vdev_id=%u mac=" QDF_MAC_ADDR_FMT,
+		   inj->vdev_id, QDF_MAC_ADDR_REF(mac));
+	return 0;
+}
+
+static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
+					      struct net_device *net_dev)
+{
+	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(net_dev);
+	uint8_t *buf = NULL;
+	void *pkt = NULL;
+	void *wma_ctx;
+	uint16_t frm_len;
+	uint16_t rtap_len = 0;
+	uint8_t *frame_ptr;
+	QDF_STATUS status;
+	uint8_t tx_vdev_id;
+
+	if (!skb || !adapter) {
+		if (skb)
+			kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+	if (skb_linearize(skb)) {
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+	if (skb->len < 24) {
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+	/* Ignore non-radiotap kernel traffic on monitor interface */
+	if (skb->len < 8 || skb->data[0] != 0 || skb->data[1] != 0) {
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+	rtap_len = skb->data[2] | (skb->data[3] << 8);
+	if (rtap_len < 8 || rtap_len >= skb->len) {
+		hdd_err_rl("%s: drop: bad rtap_len=%u skb->len=%u",
+			   __func__, rtap_len, skb->len);
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+	if (adapter->vdev_id == 0xFF) {
+		hdd_err_rl("%s: drop: invalid vdev_id=255", __func__);
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	frame_ptr = skb->data + rtap_len;
+	frm_len = (uint16_t)(skb->len - rtap_len);
+	if (frm_len < 24 || frm_len > 2352) {
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	wma_ctx = __cds_get_context(QDF_MODULE_ID_WMA, __func__);
+	if (!wma_ctx) {
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	status = cds_packet_alloc(frm_len, (void **)&buf, &pkt);
+	if (!QDF_IS_STATUS_SUCCESS(status) || !buf || !pkt) {
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
+
+	qdf_mem_copy(buf, frame_ptr, frm_len);
+	kfree_skb(skb);
+
+	/* ex18a: prefer hidden non-monitor STA inject vdev.
+	 * Creation is in mon_open (process context), not TX path.
+	 * Keep monitor vdev as fallback for debug/old behavior.
+	 *
+	 * Pass monitor vdev_id to wma_tx_packet so WMA keeps monitor
+	 * chanfreq/context; WMA routes peerless mgmt TX to inject vdev
+	 * via g_cupid_inject_tx_vdev global.
+	 */
+	tx_vdev_id = adapter->vdev_id;
+	if (adapter->device_mode == QDF_MONITOR_MODE) {
+		uint8_t inj = cupid_mon_get_inject_vdev_id();
+		if (inj != 0xFF)
+			tx_vdev_id = inj;
+		else
+			hdd_err_rl("cupid_inject: no inject vdev, fallback mon_vdev=%u",
+				   adapter->vdev_id);
+	}
+
+	status = wma_tx_packet(wma_ctx, pkt, frm_len,
+			       TXRX_FRM_802_11_MGMT, ANI_TXDIR_TODS,
+			       0, NULL, buf, NULL, NULL,
+			       0, adapter->vdev_id, false, 0,
+			       0, 0);
+	hdd_err_rl("%s: mon_tx status=%d frm_len=%u rtap=%u mon_vdev=%u tx_vdev=%u mode=%d",
+		   __func__, status, frm_len, rtap_len,
+		   adapter->vdev_id, tx_vdev_id, adapter->device_mode);
+
+	return NETDEV_TX_OK;
 }
 
 static netdev_tx_t hdd_mon_hard_start_xmit(struct sk_buff *skb,
-\t\t\t\t\t    struct net_device *net_dev)
+					    struct net_device *net_dev)
 {
-\tnetdev_tx_t ret;
-\tstruct osif_vdev_sync *vdev_sync;
-\tint sync_ret;
+	netdev_tx_t ret;
+	struct osif_vdev_sync *vdev_sync;
+	int sync_ret;
 
-\tsync_ret = osif_vdev_sync_trans_start(net_dev, &vdev_sync);
-\tif (sync_ret) {
-\t\thdd_err_rl("%s: drop: osif_vdev_sync_trans_start failed ret=%d len=%u",
-\t\t\t   __func__, sync_ret, skb ? skb->len : 0);
-\t\tif (skb)
-\t\t\tkfree_skb(skb);
-\t\treturn NETDEV_TX_OK;
-\t}
+	sync_ret = osif_vdev_sync_trans_start(net_dev, &vdev_sync);
+	if (sync_ret) {
+		hdd_err_rl("%s: drop: osif_vdev_sync_trans_start failed ret=%d len=%u",
+			   __func__, sync_ret, skb ? skb->len : 0);
+		if (skb)
+			kfree_skb(skb);
+		return NETDEV_TX_OK;
+	}
 
-\tret = __hdd_mon_hard_start_xmit(skb, net_dev);
-\tosif_vdev_sync_trans_stop(vdev_sync);
-\treturn ret;
+	ret = __hdd_mon_hard_start_xmit(skb, net_dev);
+	osif_vdev_sync_trans_stop(vdev_sync);
+	return ret;
 }
 
 static const struct net_device_ops wlan_mon_drv_ops = {
-\t.ndo_open = hdd_mon_open,
-\t.ndo_stop = hdd_stop,
-\t.ndo_get_stats = hdd_get_stats,
-\t.ndo_start_xmit = hdd_mon_hard_start_xmit,
+	.ndo_open = hdd_mon_open,
+	.ndo_stop = hdd_stop,
+	.ndo_get_stats = hdd_get_stats,
+	.ndo_start_xmit = hdd_mon_hard_start_xmit,
 };"""
     assert src.count(ops_anchor) == 1, "ops_anchor mismatch in wlan_hdd_main.c"
     src = src.replace(ops_anchor, ops_replacement, 1)
@@ -159,10 +287,50 @@ static const struct net_device_ops wlan_mon_drv_ops = {
 else:
     print("INFO: hdd_mon_hard_start_xmit already present in wlan_hdd_main.c")
 
+# ex18a: forward decls for inject-vdev helpers (defs emitted near mon ops).
+if "/* cupid ex18a forward decls" not in src:
+    # Ensure mutex API is available (DEFINE_MUTEX/mutex_lock).
+    if "#include <linux/mutex.h>" not in src:
+        inc_anchor = '#include <linux/etherdevice.h>'
+        if inc_anchor in src:
+            src = src.replace(inc_anchor, inc_anchor + '\n#include <linux/mutex.h>', 1)
+            print("OK: added linux/mutex.h include to wlan_hdd_main.c")
+        else:
+            inc_anchor2 = '#include <linux/kernel.h>'
+            if inc_anchor2 in src:
+                src = src.replace(inc_anchor2, inc_anchor2 + '\n#include <linux/mutex.h>', 1)
+                print("OK: added linux/mutex.h include to wlan_hdd_main.c (fallback)")
+            else:
+                print("WARN: could not add linux/mutex.h include to wlan_hdd_main.c")
+    decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
+    decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
+static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter);
+static uint8_t cupid_mon_get_inject_vdev_id(void);
+static void cupid_mon_clear_inject_adapter(void);
+static void cupid_mon_forget_inject_adapter(void);
+
+"""
+    if src.count(decl_anchor) == 1:
+        src = src.replace(decl_anchor, decls + decl_anchor, 1)
+        print("OK: added cupid inject forward decls in wlan_hdd_main.c")
+    else:
+        print("WARN: mon_open decl anchor not found for cupid inject forward decls")
+else:
+    print("INFO: cupid inject forward decls already present")
+
 if "mon_tx: carrier_on" not in src:
     old_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");"""
-    new_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");
-\t\tif (adapter->vdev_id != 0xFF) {
+    new_open = """		hdd_err("hdd_wlan_start_modules() successful !");
+		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
+		 * Process context only. Failure is non-fatal (fallback to mon vdev).
+		 */
+		{
+			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
+				   __inj_ret, adapter->vdev_id,
+				   cupid_mon_get_inject_vdev_id());
+		}
+		if (adapter->vdev_id != 0xFF) {
 \t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
 \t\t\tcdp_config_param_type vdev_param = {0};
 \t\t\tQDF_STATUS raw_status;
@@ -196,6 +364,26 @@ if "mon_tx: carrier_on" not in src:
     assert src.count(old_open) == 1, "old_open mismatch in wlan_hdd_main.c"
     src = src.replace(old_open, new_open, 1)
     print("OK: patched __hdd_mon_open in wlan_hdd_main.c")
+elif "cupid_inject: ensure_inject_vdev" not in src:
+    # Source already has mon_tx carrier_on patch but not ex18a inject hook.
+    inj_anchor = """		hdd_err("hdd_wlan_start_modules() successful !");
+		if (adapter->vdev_id != 0xFF) {"""
+    inj_replace = """		hdd_err("hdd_wlan_start_modules() successful !");
+		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
+		 * Process context only. Failure is non-fatal (fallback to mon vdev).
+		 */
+		{
+			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
+				   __inj_ret, adapter->vdev_id,
+				   cupid_mon_get_inject_vdev_id());
+		}
+		if (adapter->vdev_id != 0xFF) {"""
+    if inj_anchor in src:
+        src = src.replace(inj_anchor, inj_replace, 1)
+        print("OK: added cupid inject ensure hook to existing mon_open patch")
+    else:
+        print("WARN: could not add cupid inject ensure hook (anchor not found)")
 elif "mon_tx: raw_encap" not in src:
     # Upgrade already-patched source tree: inject raw encap before carrier_on.
     carrier_anchor = """\t\tif (adapter->vdev_id != 0xFF) {
@@ -204,8 +392,15 @@ elif "mon_tx: raw_encap" not in src:
 \t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
 \t\t\t\tadapter->vdev_id, adapter->device_mode);
 \t\t} else {"""
-    carrier_replace = """\t\tif (adapter->vdev_id != 0xFF) {
-\t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
+    carrier_replace = """		if (adapter->vdev_id != 0xFF) {
+			/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection. */
+			{
+				int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+				hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
+					   __inj_ret, adapter->vdev_id,
+					   cupid_mon_get_inject_vdev_id());
+			}
+			void *soc = cds_get_context(QDF_MODULE_ID_SOC);
 \t\t\tcdp_config_param_type vdev_param = {0};
 \t\t\tQDF_STATUS raw_status;
 \t\t\tvdev_param.cdp_vdev_param_tx_encap = htt_cmn_pkt_type_raw;
@@ -261,23 +456,174 @@ else:
         src = src.replace(old_open, new_open, 1)
         print("OK: upgraded __hdd_mon_open with monitor flow_pool_map in wlan_hdd_main.c")
 
+# ex18a: if source already has carrier_on but not inject hook, add it.
+if "mon_tx: carrier_on" in src and "cupid_inject: ensure_inject_vdev" not in src:
+    inj_anchor = """		hdd_err("hdd_wlan_start_modules() successful !");
+		if (adapter->vdev_id != 0xFF) {"""
+    inj_replace = """		hdd_err("hdd_wlan_start_modules() successful !");
+		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
+		 * Process context only. Failure is non-fatal (fallback to mon vdev).
+		 */
+		{
+			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
+				   __inj_ret, adapter->vdev_id,
+				   cupid_mon_get_inject_vdev_id());
+		}
+		if (adapter->vdev_id != 0xFF) {"""
+    if inj_anchor in src:
+        src = src.replace(inj_anchor, inj_replace, 1)
+        print("OK: upgraded existing __hdd_mon_open with ex18a inject ensure hook")
+    else:
+        print("WARN: could not add ex18a inject hook to existing mon_open")
+
 if "cupid_mon_helper_stop();" not in src:
     stop_anchor = "\terrno = hdd_stop_no_trans(net_dev);"
     stop_replace = (
         "\t{\n"
         "\t\tstruct hdd_adapter *__mon_adp = WLAN_HDD_GET_PRIV_PTR(net_dev);\n"
-        "\t\tif (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE)\n"
+        "\t\tif (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE) {\n"
         "\t\t\tcupid_mon_helper_stop();\n"
+        "\t\t\tcupid_mon_clear_inject_adapter();\n"
+        "\t\t}\n"
         "\t}\n\n"
         + stop_anchor
     )
     hdd_stop_sig = "static int hdd_stop(struct net_device *net_dev)"
     assert src.count(hdd_stop_sig) == 1, "hdd_stop_sig mismatch in wlan_hdd_main.c"
-    src = src.replace(hdd_stop_sig, "extern void cupid_mon_helper_stop(void);\n\n" + hdd_stop_sig, 1)
+    src = src.replace(hdd_stop_sig,
+                      "extern void cupid_mon_helper_stop(void);\n\n" + hdd_stop_sig, 1)
     assert src.count(stop_anchor) == 1, "stop_anchor mismatch in wlan_hdd_main.c"
     src = src.replace(stop_anchor, stop_replace, 1)
     print("OK: patched hdd_stop teardown hook in wlan_hdd_main.c")
+elif "cupid_mon_clear_inject_adapter();" not in src:
+    old_stop = """		if (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE)
+			cupid_mon_helper_stop();"""
+    new_stop = """		if (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE) {
+			cupid_mon_helper_stop();
+			cupid_mon_clear_inject_adapter();
+		}"""
+    if old_stop in src:
+        # no extern needed: static definition is emitted earlier (ops_replacement)
+        src = src.replace(old_stop, new_stop, 1)
+        print("OK: upgraded hdd_stop to clear cupid inject adapter")
+    else:
+        print("WARN: could not upgrade hdd_stop inject clear hook")
 
+
+# ex18a: best-effort SSR revival for hidden inject vdev.
+# hdd_start_all_adapters() restarts monitor adapters after SSR but not our
+# hidden inject STA adapter (it is not UP). Revive inject vdev when monitor
+# restarts. Failure is non-fatal.
+if "cupid_inject: SSR revive" not in src:
+    ssr_old = """\t\tcase QDF_MONITOR_MODE:
+\t\t\tif (wlan_hdd_is_session_type_monitor(
+\t\t\t    adapter->device_mode) &&
+\t\t\t    ucfg_pkt_capture_get_mode(hdd_ctx->psoc) !=
+\t\t\t\t\t\tPACKET_CAPTURE_MODE_DISABLE) {
+\t\t\t\tstruct hdd_adapter *sta_adapter;
+
+\t\t\t\tsta_adapter = hdd_get_adapter(hdd_ctx,
+\t\t\t\t\t\t\t      QDF_STA_MODE);
+\t\t\t\tif (!sta_adapter) {
+\t\t\t\t\thdd_err("No station interface found");
+\t\t\t\t\treturn -EINVAL;
+\t\t\t\t}
+
+\t\t\t\thdd_map_monitor_interface_vdev(sta_adapter);
+\t\t\t\tbreak;
+\t\t\t}
+\t\t\thdd_start_station_adapter(adapter);
+\t\t\thdd_set_mon_rx_cb(adapter->dev);
+
+\t\t\twlan_hdd_set_mon_chan(
+\t\t\t\t\tadapter, adapter->mon_chan_freq,
+\t\t\t\t\tadapter->mon_bandwidth);
+\t\t\tbreak;"""
+    ssr_new = """		case QDF_MONITOR_MODE:
+			if (wlan_hdd_is_session_type_monitor(
+			    adapter->device_mode) &&
+			    ucfg_pkt_capture_get_mode(hdd_ctx->psoc) !=
+						PACKET_CAPTURE_MODE_DISABLE) {
+				struct hdd_adapter *sta_adapter;
+
+				sta_adapter = hdd_get_adapter(hdd_ctx,
+							      QDF_STA_MODE);
+				if (!sta_adapter) {
+					hdd_err("No station interface found");
+					return -EINVAL;
+				}
+
+				hdd_map_monitor_interface_vdev(sta_adapter);
+				/* ex18a: best-effort inject-vdev revival after SSR.
+				 * FW state is gone after SSR; forget stale host cache so
+				 * ensure_inject_vdev() recreates. Old adapter may leak
+				 * (rare SSR path) but avoids stale-vdev TX.
+				 */
+				cupid_mon_forget_inject_adapter();
+				{
+					int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+					hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
+						   __inj_ret, adapter->vdev_id,
+						   cupid_mon_get_inject_vdev_id());
+				}
+				break;
+			}
+			hdd_start_station_adapter(adapter);
+			hdd_set_mon_rx_cb(adapter->dev);
+
+			wlan_hdd_set_mon_chan(
+					adapter, adapter->mon_chan_freq,
+					adapter->mon_bandwidth);
+			/* ex18a: best-effort inject-vdev revival after SSR.
+			 * FW state is gone after SSR; forget stale host cache so
+			 * ensure_inject_vdev() recreates. Old adapter may leak
+			 * (rare SSR path) but avoids stale-vdev TX.
+			 */
+			cupid_mon_forget_inject_adapter();
+			{
+				int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+				hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
+					   __inj_ret, adapter->vdev_id,
+					   cupid_mon_get_inject_vdev_id());
+			}
+			break;"""
+    if ssr_old in src:
+        src = src.replace(ssr_old, ssr_new, 1)
+        print("OK: patched hdd_start_all_adapters monitor SSR revive hook")
+    else:
+        # Fallback: inject after hdd_set_mon_rx_cb + set_mon_chan block by smaller anchor.
+        ssr_old2 = """			hdd_start_station_adapter(adapter);
+			hdd_set_mon_rx_cb(adapter->dev);
+
+			wlan_hdd_set_mon_chan(
+					adapter, adapter->mon_chan_freq,
+					adapter->mon_bandwidth);
+			break;"""
+        ssr_new2 = """			hdd_start_station_adapter(adapter);
+			hdd_set_mon_rx_cb(adapter->dev);
+
+			wlan_hdd_set_mon_chan(
+					adapter, adapter->mon_chan_freq,
+					adapter->mon_bandwidth);
+			/* ex18a: best-effort inject-vdev revival after SSR.
+			 * FW state is gone after SSR; forget stale host cache so
+			 * ensure_inject_vdev() recreates. Old adapter may leak
+			 * (rare SSR path) but avoids stale-vdev TX.
+			 */
+			cupid_mon_forget_inject_adapter();
+			{
+				int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+				hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
+					   __inj_ret, adapter->vdev_id,
+					   cupid_mon_get_inject_vdev_id());
+			}
+			break;"""
+        if ssr_old2 in src:
+            src = src.replace(ssr_old2, ssr_new2, 1)
+            print("OK: patched hdd_start_all_adapters monitor SSR revive hook (fallback anchor)")
+        else:
+            print("WARN: could not patch hdd_start_all_adapters SSR revive hook (anchor not found)")
 hdd_path.write_text(src)
 
 # ---------------------------------------------------------------------------
@@ -317,7 +663,8 @@ if "cupid_mon_helper_stop" not in wma_src:
 static bool mon_helper_enable = false;
 module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
-		 "Route peerless monitor TX via hidden helper vdev (1=on default, 0=direct).");
+		 "Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). "
+		 "Default off: helper-vdev setup unstable on some cupid FW.");
 
 static uint mon_helper_vdev_type = 2; /* 3=AP (OP9P default), 2=STA (Loukious) */
 module_param(mon_helper_vdev_type, uint, 0644);
@@ -328,7 +675,7 @@ static bool mon_direct_dp = false;
 module_param(mon_direct_dp, bool, 0644);
 MODULE_PARM_DESC(mon_direct_dp,
 		 "When helper enabled: 1=Pure DP, 0=WMI mgmt. "
-		 "When helper disabled: 0=mgmt descriptor/WMI path (default), 1=DP-direct.");
+		 "When helper disabled: 0=mgmt descriptor/WMI path (default, safe no-crash), 1=DP-direct debug.");
 
 struct cupid_mon_slot {
 	qdf_nbuf_t nbuf;
@@ -707,6 +1054,8 @@ static void cupid_mon_helper_work(struct work_struct *work)
 
 	mutex_lock(&g_cupid_mon.helper_lock);
 	for (;;) {
+		struct wmi_mgmt_params params = {0};
+		struct cupid_mon_slot *slot;
 		uint16_t desc_id;
 
 		spin_lock_irqsave(&g_cupid_mon.lock, flags);
@@ -723,21 +1072,14 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		if (!nbuf)
 			break;
 
-		if (!wma || !wma->wmi_handle) {
+		if (!wma || !wma->wmi_handle || !mon_helper_enable) {
+			/* only run when explicitly enabled */
 			qdf_nbuf_free(nbuf);
 			continue;
 		}
 
-		if (!chanfreq && mon_vdev_id < wma->max_bssid)
-			chanfreq = wma->interfaces[mon_vdev_id].ch_freq;
-		if (!chanfreq) {
-			wma_err_rl("mon_helper: no chanfreq for mon_vdev=%u, dropping frame", mon_vdev_id);
-			qdf_nbuf_free(nbuf);
-			continue;
-		}
 		status = cupid_mon_helper_ensure(wma, mon_vdev_id, chanfreq);
 		if (QDF_IS_STATUS_ERROR(status)) {
-			wma_err_rl("mon_helper: ensure failed st=%d mon_vdev=%u freq=%u", status, mon_vdev_id, chanfreq);
 			qdf_nbuf_free(nbuf);
 			continue;
 		}
@@ -745,6 +1087,7 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		spin_lock_irqsave(&g_cupid_mon.lock, flags);
 		desc_id = CUPID_MON_DESC_TAG |
 			  ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);
+		slot = &g_cupid_mon.slots[desc_id % CUPID_MON_SLOT_COUNT];
 		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 
 		if (mon_direct_dp) {
@@ -807,71 +1150,46 @@ static void cupid_mon_helper_work(struct work_struct *work)
 			continue;
 		}
 
-		/* OTA path: send mgmt frame via hidden helper STA vdev.
-		 * Use WMA 4-arg wma_mgmt_unified_cmd_send() (handles WMI-vs-DP
-		 * mgmt service path). Pass tagged desc_id so the completion hook
-		 * in wma_mgmt.c can free the nbuf/slot.
-		 */
-		{
-			struct wlan_objmgr_vdev *helper_vdev =
-				wma->interfaces[g_cupid_mon.vdev_id].vdev;
-			struct wmi_mgmt_params wmi_p = {0};
-			struct cupid_mon_slot *slot;
-			unsigned long flags2;
-			uint16_t desc_id2;
-			uint16_t frm_len = (uint16_t)qdf_nbuf_len(nbuf);
+		spin_lock_irqsave(&g_cupid_mon.lock, flags);
+		if (slot->nbuf) {
+			qdf_nbuf_free(slot->nbuf);
+			slot->nbuf = NULL;
+		}
+		slot->nbuf = nbuf;
+		slot->desc_id = desc_id;
+		spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 
-			if (!helper_vdev) {
-				wma_err_rl("mon_helper: no helper vdev obj, dropping frame");
-				qdf_nbuf_free(nbuf);
-				continue;
-			}
+		params.tx_frame = nbuf;
+		params.frm_len = (uint16_t)qdf_nbuf_len(nbuf);
+		params.vdev_id = g_cupid_mon.vdev_id;
+		params.chanfreq = (uint16_t)chanfreq;
+		params.desc_id = desc_id;
+		params.pdata = qdf_nbuf_data(nbuf);
+		params.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+		params.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
 
-			spin_lock_irqsave(&g_cupid_mon.lock, flags2);
-			desc_id2 = CUPID_MON_DESC_TAG |
-				   ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);
-			slot = &g_cupid_mon.slots[desc_id2 % CUPID_MON_SLOT_COUNT];
-			if (slot->nbuf) {
-				qdf_nbuf_free(slot->nbuf);
+		if (!params.qdf_ctx) {
+			status = QDF_STATUS_E_INVAL;
+		} else {
+			status = wmi_mgmt_unified_cmd_send(wma->wmi_handle,
+							   &params);
+		}
+		if (QDF_IS_STATUS_ERROR(status)) {
+			spin_lock_irqsave(&g_cupid_mon.lock, flags);
+			if (slot->nbuf == nbuf && slot->desc_id == desc_id) {
 				slot->nbuf = NULL;
+				slot->desc_id = 0;
 			}
-			slot->nbuf = nbuf;
-			slot->desc_id = desc_id2;
-			spin_unlock_irqrestore(&g_cupid_mon.lock, flags2);
-
-			wmi_p.tx_frame = nbuf;
-			wmi_p.frm_len = frm_len;
-			wmi_p.vdev_id = g_cupid_mon.vdev_id;
-			wmi_p.chanfreq = (uint16_t)chanfreq;
-			wmi_p.desc_id = desc_id2;
-			wmi_p.pdata = qdf_nbuf_data(nbuf);
-			wmi_p.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
-			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
-
-			if (!wmi_p.qdf_ctx) {
-				status = QDF_STATUS_E_INVAL;
-			} else {
-				status = wma_mgmt_unified_cmd_send(helper_vdev,
-								   nbuf, desc_id2,
-								   &wmi_p);
-			}
-			if (QDF_IS_STATUS_ERROR(status)) {
-				spin_lock_irqsave(&g_cupid_mon.lock, flags2);
-				if (slot->nbuf == nbuf && slot->desc_id == desc_id2) {
-					slot->nbuf = NULL;
-					slot->desc_id = 0;
-				}
-				spin_unlock_irqrestore(&g_cupid_mon.lock, flags2);
-				wma_err_rl("mon_helper: TX_FAIL st=%d desc=0x%x vdev=%u freq=%u len=%u",
-					   status, desc_id2, g_cupid_mon.vdev_id, chanfreq, frm_len);
-				qdf_nbuf_free(nbuf);
-			} else {
-				atomic64_inc(&g_cupid_mon.wmi_submitted);
-				wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
-					   desc_id2, g_cupid_mon.vdev_id, chanfreq, frm_len,
-					   atomic64_read(&g_cupid_mon.wmi_submitted));
-			}
-			continue;
+			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+			wma_err_rl("mon_helper: WMI_FAIL=%d vdev=%u freq=%u",
+				   status, params.vdev_id, chanfreq);
+			qdf_nbuf_free(nbuf);
+		} else {
+			atomic64_inc(&g_cupid_mon.wmi_submitted);
+			wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
+				   desc_id, params.vdev_id, chanfreq,
+				   params.frm_len,
+				   atomic64_read(&g_cupid_mon.wmi_submitted));
 		}
 	}
 	mutex_unlock(&g_cupid_mon.helper_lock);
@@ -883,8 +1201,6 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
 					   qdf_nbuf_t nbuf)
 {
 	unsigned long flags;
-	/* NOTE: no mon_helper_enable gate here; default monitor TX path uses
-	 * this helper when monitor vdev has no bss peer. */
 
 	if (!READ_ONCE(g_cupid_mon.initialized)) {
 		spin_lock_init(&g_cupid_mon.lock);
@@ -928,7 +1244,11 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
     )
     tx_replace = (
         "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
-        "\t\t/* Force helper path (debug/override). */\n"
+        "\t\t/* Debug/opt-in: hidden helper vdev path.\n"
+        "\t\t * DISABLED by default (mon_helper_enable=false) because\n"
+        "\t\t * WMI-level helper vdev creation can destabilize FW on this\n"
+        "\t\t * device. Enable only for explicit experiments.\n"
+        "\t\t */\n"
         "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
         "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
         "\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
@@ -940,7 +1260,9 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\tdownld_comp_required = false;\n"
         "\t\t}\n"
         "\t} else if (!peer && iface && iface->vdev && mon_direct_dp) {\n"
-        "\t\t/* Debug-only DP-direct TX on monitor vdev. Not default. */\n"
+        "\t\t/* Debug-only: DP-direct TX on monitor vdev (no helper vdev).\n"
+        "\t\t * Known: driver may accept frames but OTA effect is unproven.\n"
+        "\t\t */\n"
         "\t\tol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);\n"
         "\t\tstruct cdp_tx_exception_metadata tx_exc = {0};\n"
         "\t\tqdf_nbuf_t unsent;\n"
@@ -976,18 +1298,21 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_SUB vdev=%u freq=%u len=%u sub=%lld\",\n"
         "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
         "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_submitted));\n"
+        "\t\t\t/* Bypass mgmt-txrx download-comp machinery. */\n"
         "\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
         "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
         "\t\t\tdownld_comp_required = false;\n"
         "\t\t\tstatus = QDF_STATUS_SUCCESS;\n"
         "\t\t}\n"
         "\t} else {\n"
-        "\t\t/* Default path.\n"
+        "\t\t/* Default safe path (NO helper vdev creation, NO NULL peer).\n"
         "\t\t * NEVER pass NULL peer to wlan_mgmt_txrx_mgmt_frame_tx(): it\n"
         "\t\t * returns E_INVAL (\"peer passed is NULL\") and drops the frame.\n"
         "\t\t *\n"
-        "\t\t * Peerless monitor mgmt TX (real case): route through hidden\n"
-        "\t\t * STA helper vdev on a workqueue (WMA mgmt send + desc/completion).\n"
+        "\t\t * ex18a route: monitor mgmt TX may be dropped by FW on monitor vdev.\n"
+        "\t\t * HDD creates a hidden STA inject vdev (driver-native path) and\n"
+        "\t\t * exports g_cupid_inject_tx_vdev. Use it for peerless mgmt TX when\n"
+        "\t\t * present. Keep monitor chanfreq (inject STA may have no chan).\n"
         "\t\t */\n"
         "\t\tif (!mgmt_param.chanfreq && iface && iface->ch_freq)\n"
         "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
@@ -1005,18 +1330,69 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\twma_err_rl(\"mon_tx: MGMT_TXRX peer path vdev=%u freq=%u len=%u st=%d\",\n"
         "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen, status);\n"
         "\t\t} else if (iface && iface->vdev) {\n"
-        "\t\t\tstatus = cupid_mon_helper_enqueue(wma_handle, vdev_id,\n"
-        "\t\t\t\t\t\t\t  mgmt_param.chanfreq,\n"
-        "\t\t\t\t\t\t\t  (qdf_nbuf_t)tx_frame);\n"
+        "\t\t\tstruct wmi_mgmt_params wmi_p = {0};\n"
+        "\t\t\tstruct cupid_mon_slot *slot;\n"
+        "\t\t\tunsigned long flags;\n"
+        "\t\t\tuint16_t desc_id;\n"
+        "\t\t\tuint8_t tx_vdev_id = vdev_id;\n"
+        "\t\t\tstruct wlan_objmgr_vdev *tx_vdev = iface->vdev;\n"
+        "\t\t\textern uint8_t g_cupid_inject_tx_vdev;\n"
+        "\n"
+        "\t\t\t/* Prefer hidden STA inject vdev created by HDD (ex18a). */\n"
+        "\t\t\tif (g_cupid_inject_tx_vdev != 0xFF &&\n"
+        "\t\t\t    g_cupid_inject_tx_vdev < wma_handle->max_bssid &&\n"
+        "\t\t\t    wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev) {\n"
+        "\t\t\t\ttx_vdev_id = g_cupid_inject_tx_vdev;\n"
+        "\t\t\t\ttx_vdev = wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev;\n"
+        "\t\t\t}\n"
+        "\n"
+        "\t\t\tif (!READ_ONCE(g_cupid_mon.initialized)) {\n"
+        "\t\t\t\tspin_lock_init(&g_cupid_mon.lock);\n"
+        "\t\t\t\tmutex_init(&g_cupid_mon.helper_lock);\n"
+        "\t\t\t\tqdf_nbuf_queue_init(&g_cupid_mon.pending);\n"
+        "\t\t\t\tINIT_WORK(&g_cupid_mon.work, cupid_mon_helper_work);\n"
+        "\t\t\t\tWRITE_ONCE(g_cupid_mon.initialized, true);\n"
+        "\t\t\t}\n"
+        "\t\t\tspin_lock_irqsave(&g_cupid_mon.lock, flags);\n"
+        "\t\t\tdesc_id = CUPID_MON_DESC_TAG | ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);\n"
+        "\t\t\tslot = &g_cupid_mon.slots[desc_id % CUPID_MON_SLOT_COUNT];\n"
+        "\t\t\tif (slot->nbuf) { qdf_nbuf_free(slot->nbuf); slot->nbuf = NULL; }\n"
+        "\t\t\tslot->nbuf = (qdf_nbuf_t)tx_frame;\n"
+        "\t\t\tslot->desc_id = desc_id;\n"
+        "\t\t\tg_cupid_mon.wma = wma_handle;\n"
+        "\t\t\tspin_unlock_irqrestore(&g_cupid_mon.lock, flags);\n"
+        "\n"
+        "\t\t\twmi_p.tx_frame = tx_frame;\n"
+        "\t\t\twmi_p.frm_len = (uint16_t)frmLen;\n"
+        "\t\t\twmi_p.vdev_id = tx_vdev_id;\n"
+        "\t\t\twmi_p.chanfreq = (uint16_t)mgmt_param.chanfreq;\n"
+        "\t\t\twmi_p.desc_id = desc_id;\n"
+        "\t\t\twmi_p.pdata = qdf_nbuf_data((qdf_nbuf_t)tx_frame);\n"
+        "\t\t\twmi_p.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);\n"
+        "\t\t\twmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;\n"
+        "\t\t\tif (!wmi_p.qdf_ctx) {\n"
+        "\t\t\t\tstatus = QDF_STATUS_E_INVAL;\n"
+        "\t\t\t} else {\n"
+        "\t\t\t\tstatus = wma_mgmt_unified_cmd_send(tx_vdev,\n"
+        "\t\t\t\t\t\t\t   (qdf_nbuf_t)tx_frame,\n"
+        "\t\t\t\t\t\t\t   desc_id, &wmi_p);\n"
+        "\t\t\t}\n"
         "\t\t\tif (QDF_IS_STATUS_SUCCESS(status)) {\n"
+        "\t\t\t\tatomic64_inc(&g_cupid_mon.wmi_submitted);\n"
         "\t\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
         "\t\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
         "\t\t\t\tdownld_comp_required = false;\n"
-        "\t\t\t\twma_err_rl(\"mon_tx: queued to helper (no peer) vdev=%u freq=%u len=%u\",\n"
-        "\t\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen);\n"
+        "\t\t\t\twma_err_rl(\"mon_tx: WMI_SUB(nopeer) desc=0x%x mon_vdev=%u tx_vdev=%u freq=%u len=%u sub=%lld\",\n"
+        "\t\t\t\t\t   desc_id, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen,\n"
+        "\t\t\t\t\t   atomic64_read(&g_cupid_mon.wmi_submitted));\n"
         "\t\t\t} else {\n"
-        "\t\t\t\twma_err_rl(\"mon_tx: helper enqueue failed vdev=%u st=%d\",\n"
-        "\t\t\t\t\t   vdev_id, status);\n"
+        "\t\t\t\tspin_lock_irqsave(&g_cupid_mon.lock, flags);\n"
+        "\t\t\t\tif (slot->nbuf == (qdf_nbuf_t)tx_frame && slot->desc_id == desc_id) {\n"
+        "\t\t\t\t\tslot->nbuf = NULL; slot->desc_id = 0;\n"
+        "\t\t\t\t}\n"
+        "\t\t\t\tspin_unlock_irqrestore(&g_cupid_mon.lock, flags);\n"
+        "\t\t\t\twma_err_rl(\"mon_tx: WMI_FAIL(nopeer) st=%d mon_vdev=%u tx_vdev=%u freq=%u len=%u\",\n"
+        "\t\t\t\t\t   status, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen);\n"
         "\t\t\t}\n"
         "\t\t} else {\n"
         "\t\t\tstatus = QDF_STATUS_E_INVAL;\n"
@@ -1030,29 +1406,217 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
     print("OK: patched wma_data.c (v3 lifecycle + Pure DP + WMI + mon_stats)")
 else:
     upgraded = False
-    # Safety: helper-vdev setup crashes on some cupid FW; default off.
-    old_def = (
-        "static bool mon_helper_enable = false;\n"
-        "module_param(mon_helper_enable, bool, 0644);\n"
-        "MODULE_PARM_DESC(mon_helper_enable,\n"
-        "\t\t \"Route peerless monitor TX via hidden AP helper vdev (1=on, 0=direct). \"\n"
-        "\t\t \"Default off: helper-vdev setup is unstable on some cupid FW.\");"
-    )
-    new_def = (
+    # Upgrade ex18a: route peerless mgmt TX through hidden STA inject vdev
+    # (g_cupid_inject_tx_vdev exported by HDD) instead of monitor vdev.
+    if "g_cupid_inject_tx_vdev" not in wma_src:
+        old_nopeer = """		/* Default safe path (NO helper vdev creation).
+		 * NEVER pass NULL peer to wlan_mgmt_txrx_mgmt_frame_tx(): it
+		 * returns E_INVAL ("peer passed is NULL") and drops the frame.
+		 *
+		 * If mgmt_txrx gave us a peer, use normal mgmt_txrx path.
+		 * If no peer (monitor peerless mgmt TX), use WMA 4-arg
+		 * wma_mgmt_unified_cmd_send() on the monitor vdev itself with a
+		 * tagged desc_id; completion hook in wma_mgmt.c frees the slot.
+		 * This avoids both NULL-peer EINVAL and helper-vdev FW crash.
+		 */
+		if (!mgmt_param.chanfreq && iface && iface->ch_freq)
+			mgmt_param.chanfreq = iface->ch_freq;
+
+		if (peer) {
+			status = wlan_mgmt_txrx_mgmt_frame_tx(peer,
+					      wma_handle->mac_context,
+					      (qdf_nbuf_t)tx_frame,
+					      NULL,
+					      tx_frm_ota_comp_cb,
+					      WLAN_UMAC_COMP_MLME,
+					      &mgmt_param);
+			wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
+			peer = NULL;
+			wma_err_rl("mon_tx: MGMT_TXRX peer path vdev=%u freq=%u len=%u st=%d",
+				   vdev_id, mgmt_param.chanfreq, frmLen, status);
+		} else if (iface && iface->vdev) {
+			struct wmi_mgmt_params wmi_p = {0};
+			struct cupid_mon_slot *slot;
+			unsigned long flags;
+			uint16_t desc_id;
+
+			if (!READ_ONCE(g_cupid_mon.initialized)) {
+				spin_lock_init(&g_cupid_mon.lock);
+				mutex_init(&g_cupid_mon.helper_lock);
+				qdf_nbuf_queue_init(&g_cupid_mon.pending);
+				INIT_WORK(&g_cupid_mon.work, cupid_mon_helper_work);
+				WRITE_ONCE(g_cupid_mon.initialized, true);
+			}
+			spin_lock_irqsave(&g_cupid_mon.lock, flags);
+			desc_id = CUPID_MON_DESC_TAG | ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);
+			slot = &g_cupid_mon.slots[desc_id % CUPID_MON_SLOT_COUNT];
+			if (slot->nbuf) { qdf_nbuf_free(slot->nbuf); slot->nbuf = NULL; }
+			slot->nbuf = (qdf_nbuf_t)tx_frame;
+			slot->desc_id = desc_id;
+			g_cupid_mon.wma = wma_handle;
+			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+
+			wmi_p.tx_frame = tx_frame;
+			wmi_p.frm_len = (uint16_t)frmLen;
+			wmi_p.vdev_id = vdev_id;
+			wmi_p.chanfreq = (uint16_t)mgmt_param.chanfreq;
+			wmi_p.desc_id = desc_id;
+			wmi_p.pdata = qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+			wmi_p.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+			if (!wmi_p.qdf_ctx) {
+				status = QDF_STATUS_E_INVAL;
+			} else {
+				status = wma_mgmt_unified_cmd_send(iface->vdev,
+								   (qdf_nbuf_t)tx_frame,
+								   desc_id, &wmi_p);
+			}
+			if (QDF_IS_STATUS_SUCCESS(status)) {
+				atomic64_inc(&g_cupid_mon.wmi_submitted);
+				wma_handle->tx_frm_download_comp_cb = NULL;
+				wma_handle->umac_data_ota_ack_cb = NULL;
+				downld_comp_required = false;
+				wma_err_rl("mon_tx: WMI_SUB(nopeer) desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
+					   desc_id, vdev_id, mgmt_param.chanfreq, frmLen,
+					   atomic64_read(&g_cupid_mon.wmi_submitted));
+			} else {
+				spin_lock_irqsave(&g_cupid_mon.lock, flags);
+				if (slot->nbuf == (qdf_nbuf_t)tx_frame && slot->desc_id == desc_id) {
+					slot->nbuf = NULL; slot->desc_id = 0;
+				}
+				spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+				wma_err_rl("mon_tx: WMI_FAIL(nopeer) st=%d vdev=%u freq=%u len=%u",
+					   status, vdev_id, mgmt_param.chanfreq, frmLen);
+			}
+		} else {
+			status = QDF_STATUS_E_INVAL;
+			wma_err_rl("mon_tx: no vdev for monitor mgmt tx (vdev=%u)", vdev_id);
+		}
+	}"""
+        new_nopeer = """		/* Default safe path (NO helper vdev creation, NO NULL peer).
+		 * NEVER pass NULL peer to wlan_mgmt_txrx_mgmt_frame_tx(): it
+		 * returns E_INVAL ("peer passed is NULL") and drops the frame.
+		 *
+		 * ex18a route: monitor mgmt TX may be dropped by FW on monitor vdev.
+		 * HDD creates a hidden STA inject vdev (driver-native path) and
+		 * exports g_cupid_inject_tx_vdev. Use it for peerless mgmt TX when
+		 * present. Keep monitor chanfreq (inject STA may have no chan).
+		 */
+		if (!mgmt_param.chanfreq && iface && iface->ch_freq)
+			mgmt_param.chanfreq = iface->ch_freq;
+
+		if (peer) {
+			status = wlan_mgmt_txrx_mgmt_frame_tx(peer,
+					      wma_handle->mac_context,
+					      (qdf_nbuf_t)tx_frame,
+					      NULL,
+					      tx_frm_ota_comp_cb,
+					      WLAN_UMAC_COMP_MLME,
+					      &mgmt_param);
+			wlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);
+			peer = NULL;
+			wma_err_rl("mon_tx: MGMT_TXRX peer path vdev=%u freq=%u len=%u st=%d",
+				   vdev_id, mgmt_param.chanfreq, frmLen, status);
+		} else if (iface && iface->vdev) {
+			struct wmi_mgmt_params wmi_p = {0};
+			struct cupid_mon_slot *slot;
+			unsigned long flags;
+			uint16_t desc_id;
+			uint8_t tx_vdev_id = vdev_id;
+			struct wlan_objmgr_vdev *tx_vdev = iface->vdev;
+			extern uint8_t g_cupid_inject_tx_vdev;
+
+			/* Prefer hidden STA inject vdev created by HDD (ex18a). */
+			if (g_cupid_inject_tx_vdev != 0xFF &&
+			    g_cupid_inject_tx_vdev < wma_handle->max_bssid &&
+			    wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev) {
+				tx_vdev_id = g_cupid_inject_tx_vdev;
+				tx_vdev = wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev;
+			}
+
+			if (!READ_ONCE(g_cupid_mon.initialized)) {
+				spin_lock_init(&g_cupid_mon.lock);
+				mutex_init(&g_cupid_mon.helper_lock);
+				qdf_nbuf_queue_init(&g_cupid_mon.pending);
+				INIT_WORK(&g_cupid_mon.work, cupid_mon_helper_work);
+				WRITE_ONCE(g_cupid_mon.initialized, true);
+			}
+			spin_lock_irqsave(&g_cupid_mon.lock, flags);
+			desc_id = CUPID_MON_DESC_TAG | ((++g_cupid_mon.seq) & CUPID_MON_DESC_SEQ_MASK);
+			slot = &g_cupid_mon.slots[desc_id % CUPID_MON_SLOT_COUNT];
+			if (slot->nbuf) { qdf_nbuf_free(slot->nbuf); slot->nbuf = NULL; }
+			slot->nbuf = (qdf_nbuf_t)tx_frame;
+			slot->desc_id = desc_id;
+			g_cupid_mon.wma = wma_handle;
+			spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+
+			wmi_p.tx_frame = tx_frame;
+			wmi_p.frm_len = (uint16_t)frmLen;
+			wmi_p.vdev_id = tx_vdev_id;
+			wmi_p.chanfreq = (uint16_t)mgmt_param.chanfreq;
+			wmi_p.desc_id = desc_id;
+			wmi_p.pdata = qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+			wmi_p.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
+			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+			if (!wmi_p.qdf_ctx) {
+				status = QDF_STATUS_E_INVAL;
+			} else {
+				status = wma_mgmt_unified_cmd_send(tx_vdev,
+								   (qdf_nbuf_t)tx_frame,
+								   desc_id, &wmi_p);
+			}
+			if (QDF_IS_STATUS_SUCCESS(status)) {
+				atomic64_inc(&g_cupid_mon.wmi_submitted);
+				wma_handle->tx_frm_download_comp_cb = NULL;
+				wma_handle->umac_data_ota_ack_cb = NULL;
+				downld_comp_required = false;
+				wma_err_rl("mon_tx: WMI_SUB(nopeer) desc=0x%x mon_vdev=%u tx_vdev=%u freq=%u len=%u sub=%lld",
+					   desc_id, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen,
+					   atomic64_read(&g_cupid_mon.wmi_submitted));
+			} else {
+				spin_lock_irqsave(&g_cupid_mon.lock, flags);
+				if (slot->nbuf == (qdf_nbuf_t)tx_frame && slot->desc_id == desc_id) {
+					slot->nbuf = NULL; slot->desc_id = 0;
+				}
+				spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
+				wma_err_rl("mon_tx: WMI_FAIL(nopeer) st=%d mon_vdev=%u tx_vdev=%u freq=%u len=%u",
+					   status, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen);
+			}
+		} else {
+			status = QDF_STATUS_E_INVAL;
+			wma_err_rl("mon_tx: no vdev for monitor mgmt tx (vdev=%u)", vdev_id);
+		}
+	}"""
+        if old_nopeer in wma_src:
+            wma_src = wma_src.replace(old_nopeer, new_nopeer, 1)
+            upgraded = True
+            print("OK: upgraded wma_data.c peerless TX to use ex18a hidden inject vdev")
+        else:
+            print("WARN: could not find safe no-peer TX block to upgrade for ex18a inject vdev")
+
+    # Safety: helper-vdev setup crashes on some cupid FW; keep default off.
+    # The ex18a hidden STA inject vdev is independent of mon_helper_enable.
+    bad_def = (
         "static bool mon_helper_enable = true;\n"
         "module_param(mon_helper_enable, bool, 0644);\n"
         "MODULE_PARM_DESC(mon_helper_enable,\n"
-        "\t\t \"Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). \"\n"
-        "\t\t \"Default on: STA helper + WMI mgmt TX path for OTA injection.\");"
+        "\t\t \"Route peerless monitor TX via hidden helper vdev (1=on default, 0=direct).\");"
     )
-    if old_def in wma_src:
-        wma_src = wma_src.replace(old_def, new_def, 1)
+    good_def = (
+        "static bool mon_helper_enable = false;\n"
+        "module_param(mon_helper_enable, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_helper_enable,\n"
+        "\t\t \"Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). \"\n"
+        "\t\t \"Default off: helper-vdev setup unstable on some cupid FW.\");"
+    )
+    if bad_def in wma_src:
+        wma_src = wma_src.replace(bad_def, good_def, 1)
         upgraded = True
-        print("OK: upgraded mon_helper_enable default to true (STA helper)")
+        print("OK: restored mon_helper_enable default to false (safety)")
 
     # Default direct_dp off: when helper is disabled this selects the
-    # mgmt descriptor/WMI path (not raw DP-direct). When helper is
-    # enabled it selects WMI mgmt cmd over Pure DP.
+    # safe mgmt descriptor/WMI path (no helper vdev creation, no crash).
+    # When helper is enabled it selects WMI mgmt cmd over Pure DP.
     old_dp_def = (
         "static bool mon_direct_dp = true;\n"
         "module_param(mon_direct_dp, bool, 0644);\n"
@@ -1063,12 +1627,12 @@ else:
         "static bool mon_direct_dp = false;\n"
         "module_param(mon_direct_dp, bool, 0644);\n"
         "MODULE_PARM_DESC(mon_direct_dp,\n"
-        "\t\t \"When helper enabled: 1=Pure DP, 0=WMI mgmt. When helper disabled: 0=mgmt descriptor/WMI path (default), 1=DP-direct.\");"
+        "\t\t \"When helper enabled: 1=Pure DP, 0=WMI mgmt. When helper disabled: 0=mgmt descriptor/WMI path (default, safe), 1=DP-direct debug.\");"
     )
     if old_dp_def in wma_src:
         wma_src = wma_src.replace(old_dp_def, new_dp_def, 1)
         upgraded = True
-        print("OK: upgraded mon_direct_dp default to false (mgmt descriptor/WMI path)")
+        print("OK: upgraded mon_direct_dp default to false (safe mgmt path)")
 
     # Upgrade path: older patched trees had a broken helper-off branch that
     # called wma_mgmt_unified_cmd_send() directly with desc_id=0 (no mgmt-txrx
@@ -1423,10 +1987,9 @@ if "dp_monitor_poll_tx_completions" not in dmain_src:
         "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
         "\t\t\t\tdp_intr_id = 0;"
     )
-    if "if (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))" not in dmain_src.split("start_time = qdf_get_log_timestamp()")[0][-400:]:
-        if intr_guard_anchor in dmain_src:
-            assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
-            dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
+    if intr_guard_anchor in dmain_src and dmain_src.count("dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx)") < 1:
+        assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
+        dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
 
     proc_guard_anchor = "\tstart_time = qdf_get_log_timestamp();"
     proc_guard_replace = (
@@ -1438,7 +2001,6 @@ if "dp_monitor_poll_tx_completions" not in dmain_src:
         assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
         dmain_src = dmain_src.replace(proc_guard_anchor, proc_guard_replace, 1)
 
-    # Upgrade: remove the broken work_done-anchored guard from d41df7df
     broken = (
         "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
         "\t\t\t\tdp_intr_id = 0;\n"
