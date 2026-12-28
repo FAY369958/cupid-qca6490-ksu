@@ -647,7 +647,7 @@ if ("mon_tx: carrier_on" in src and
     if inj_anchor in src:
         src = src.replace(inj_anchor, inj_replace, 1)
         print("OK: upgraded existing __hdd_mon_open with ex18a inject ensure hook")
-    elif "cupid_mon_schedule_inject(adapter);" in src:
+    elif "cupid_mon_schedule_inject(adapter);" in src or "cupid_mon_record_adapter(adapter);" in src:
         print("OK: ex18a async inject hook already present in __hdd_mon_open")
     else:
         print("WARN: could not add ex18a inject hook to existing mon_open")
@@ -1580,6 +1580,16 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\twmi_p.pdata = qdf_nbuf_data((qdf_nbuf_t)tx_frame);\n"
         "\t\t\twmi_p.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);\n"
         "\t\t\twmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;\n"
+        "\t\t\t/* 6490/peach_v2 proven (oplus 0013/0008): deauth/disassoc need\n"
+        "\t\t\t * MGMT_TX_USE_INCORRECT_KEY for FW to accept monitor/helper mgmt TX.\n"
+        "\t\t\t * Without this flag FW returns TX_COMP status=1 (DISCARD).\n"
+        "\t\t\t * Channel is dynamic (monitor chanfreq above), never hardcoded.\n"
+        "\t\t\t */\n"
+        "\t\t\t{\n"
+        "\t\t\t\tconst uint8_t *__fc = (const uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);\n"
+        "\t\t\t\tif (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0))\n"
+        "\t\t\t\t\twmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;\n"
+        "\t\t\t}\n"
         "\t\t\tif (!wmi_p.qdf_ctx) {\n"
         "\t\t\t\tstatus = QDF_STATUS_E_INVAL;\n"
         "\t\t\t} else {\n"
@@ -1592,9 +1602,9 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\t\twma_handle->tx_frm_download_comp_cb = NULL;\n"
         "\t\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
         "\t\t\t\tdownld_comp_required = false;\n"
-        "\t\t\t\twma_err_rl(\"mon_tx: WMI_SUB(nopeer) desc=0x%x mon_vdev=%u tx_vdev=%u freq=%u len=%u sub=%lld\",\n"
+        "\t\t\t\twma_err_rl(\"mon_tx: WMI_SUB(nopeer) desc=0x%x mon_vdev=%u tx_vdev=%u freq=%u len=%u flags=0x%x sub=%lld\",\n"
         "\t\t\t\t\t   desc_id, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen,\n"
-        "\t\t\t\t\t   atomic64_read(&g_cupid_mon.wmi_submitted));\n"
+        "\t\t\t\t\t   (unsigned)wmi_p.tx_flags, atomic64_read(&g_cupid_mon.wmi_submitted));\n"
         "\t\t\t} else {\n"
         "\t\t\t\tspin_lock_irqsave(&g_cupid_mon.lock, flags);\n"
         "\t\t\t\tif (slot->nbuf == (qdf_nbuf_t)tx_frame && slot->desc_id == desc_id) {\n"
@@ -1616,6 +1626,67 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
     print("OK: patched wma_data.c (v3 lifecycle + Pure DP + WMI + mon_stats)")
 else:
     upgraded = False
+    # Upgrade: add MGMT_TX_USE_INCORRECT_KEY for deauth/disassoc on nopeer WMI TX.
+    # Proven on 6490/peach_v2 (oplus 0013): without this FW returns TX_COMP status=1.
+    # Dynamic channel (monitor chanfreq) unchanged. Idempotent.
+    if "wmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;" not in wma_src and "mon_tx: WMI_SUB(nopeer)" in wma_src:
+        old_tf = """			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+			if (!wmi_p.qdf_ctx) {
+				status = QDF_STATUS_E_INVAL;
+			} else {
+				status = wma_mgmt_unified_cmd_send(tx_vdev,
+								   (qdf_nbuf_t)tx_frame,
+								   desc_id, &wmi_p);
+			}"""
+        new_tf = """			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+			/* 6490/peach_v2 proven (oplus 0013/0008): deauth/disassoc need
+			 * MGMT_TX_USE_INCORRECT_KEY for FW to accept monitor/helper mgmt TX.
+			 * Without this flag FW returns TX_COMP status=1 (DISCARD).
+			 * Channel is dynamic (monitor chanfreq above), never hardcoded.
+			 */
+			{
+				const uint8_t *__fc = (const uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0))
+					wmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
+			}
+			if (!wmi_p.qdf_ctx) {
+				status = QDF_STATUS_E_INVAL;
+			} else {
+				status = wma_mgmt_unified_cmd_send(tx_vdev,
+								   (qdf_nbuf_t)tx_frame,
+								   desc_id, &wmi_p);
+			}"""
+        if old_tf in wma_src:
+            wma_src = wma_src.replace(old_tf, new_tf, 1)
+            upgraded = True
+            print("OK: upgraded wma_data.c nopeer TX with MGMT_TX_USE_INCORRECT_KEY (tx_vdev path)")
+        else:
+            # older variant used iface->vdev
+            old_tf2 = """			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+			if (!wmi_p.qdf_ctx) {
+				status = QDF_STATUS_E_INVAL;
+			} else {
+				status = wma_mgmt_unified_cmd_send(iface->vdev,
+								   (qdf_nbuf_t)tx_frame,
+								   desc_id, &wmi_p);
+			}"""
+            new_tf2 = old_tf2.replace(
+                """			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+			if (!wmi_p.qdf_ctx) {""",
+                """			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+			/* 6490/peach_v2 proven (oplus 0013): deauth/disassoc need WRONG_KEY flag. */
+			{
+				const uint8_t *__fc = (const uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0))
+					wmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
+			}
+			if (!wmi_p.qdf_ctx) {""")
+            if old_tf2 in wma_src:
+                wma_src = wma_src.replace(old_tf2, new_tf2, 1)
+                upgraded = True
+                print("OK: upgraded wma_data.c nopeer TX with MGMT_TX_USE_INCORRECT_KEY (iface->vdev path)")
+            else:
+                print("WARN: could not auto-upgrade tx_flags for existing nopeer block")
     # Upgrade ex18a: route peerless mgmt TX through hidden STA inject vdev
     # (g_cupid_inject_tx_vdev exported by HDD) instead of monitor vdev.
     if "g_cupid_inject_tx_vdev" not in wma_src:
@@ -1780,9 +1851,9 @@ else:
 				wma_handle->tx_frm_download_comp_cb = NULL;
 				wma_handle->umac_data_ota_ack_cb = NULL;
 				downld_comp_required = false;
-				wma_err_rl("mon_tx: WMI_SUB(nopeer) desc=0x%x mon_vdev=%u tx_vdev=%u freq=%u len=%u sub=%lld",
+				wma_err_rl("mon_tx: WMI_SUB(nopeer) desc=0x%x mon_vdev=%u tx_vdev=%u freq=%u len=%u flags=0x%x sub=%lld",
 					   desc_id, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen,
-					   atomic64_read(&g_cupid_mon.wmi_submitted));
+					   (unsigned)wmi_p.tx_flags, atomic64_read(&g_cupid_mon.wmi_submitted));
 			} else {
 				spin_lock_irqsave(&g_cupid_mon.lock, flags);
 				if (slot->nbuf == (qdf_nbuf_t)tx_frame && slot->desc_id == desc_id) {
