@@ -126,18 +126,30 @@ static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 
 static void cupid_mon_clear_inject_adapter(void)
 {
-	mutex_lock(&g_cupid_inject_lock);
-	/* Keep adapter pointer to avoid leaking STA vdevs/netdevs across
-	 * normal monitor down/up cycles. Only disable TX routing.
-	 * After SSR use cupid_mon_forget_inject_adapter() before revive.
+	/* Disable TX routing and prevent async create from using stale monitor
+	 * adapter pointer during/after teardown. Keep inject STA adapter pointer
+	 * to avoid leaking STA vdevs/netdevs across normal monitor down/up
+	 * cycles (next enable can reuse it). After SSR use
+	 * cupid_mon_forget_inject_adapter() before revive.
+	 *
+	 * Do NOT cancel_work_sync() here: this can run from hdd_stop/ndo_stop
+	 * (RTNL may be held). The inject work may take RTNL via
+	 * hdd_open_adapter/register_netdev, so syncing here can deadlock ->
+	 * watchdog reboot. Flags are enough: work checks want/enable/mon.
 	 */
+	mutex_lock(&g_cupid_inject_lock);
 	g_cupid_inject_want = false;
 	g_cupid_inject_tx_vdev = 0xFF;
+	g_cupid_inject_mon_adapter = NULL;
 	mutex_unlock(&g_cupid_inject_lock);
 }
 
 static void cupid_mon_forget_inject_adapter(void)
 {
+	/* SSR/revive reset. Do NOT cancel_work_sync(): may be called from paths
+	 * that cannot safely wait for RTNL-taking inject work. Flags prevent
+	 * stale work from publishing routing.
+	 */
 	mutex_lock(&g_cupid_inject_lock);
 	g_cupid_inject_want = false;
 	g_cupid_inject_adapter = NULL;
@@ -162,23 +174,27 @@ static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
 
 static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 {
-	struct hdd_context *hdd_ctx;
+	struct hdd_context *hdd_ctx = NULL;
 	struct hdd_adapter *inj = NULL;
 	struct hdd_adapter_create_param params = {0};
 	uint8_t mac[QDF_MAC_ADDR_SIZE];
+	uint8_t mon_mac[QDF_MAC_ADDR_SIZE];
 	uint8_t *base_mac;
+	uint8_t nonce;
+	bool have_mon_mac = false;
 	int ret;
 
 	if (!cupid_mon_inject_enable)
 		return -EOPNOTSUPP;
 	if (!mon_adapter)
 		return -EINVAL;
-	hdd_ctx = WLAN_HDD_GET_CTX(mon_adapter);
-	if (!hdd_ctx)
-		return -EINVAL;
 
+	/* Snapshot under lock to avoid racing monitor teardown/mode switch.
+	 * Do not dereference mon_adapter before confirming it is still current.
+	 */
 	mutex_lock(&g_cupid_inject_lock);
-	if (!g_cupid_inject_want) {
+	if (!g_cupid_inject_want || !cupid_mon_inject_enable ||
+	    !g_cupid_inject_mon_adapter || g_cupid_inject_mon_adapter != mon_adapter) {
 		mutex_unlock(&g_cupid_inject_lock);
 		return -EAGAIN;
 	}
@@ -190,28 +206,41 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 		mutex_unlock(&g_cupid_inject_lock);
 		return 0;
 	}
+	/* stale/incomplete cached adapter: clear routing, keep creation below */
 	g_cupid_inject_adapter = NULL;
 	g_cupid_inject_tx_vdev = 0xFF;
+	hdd_ctx = WLAN_HDD_GET_CTX(mon_adapter);
+	qdf_mem_zero(mon_mac, sizeof(mon_mac));
+	if (mon_adapter->mac_addr.bytes[0] || mon_adapter->mac_addr.bytes[5]) {
+		qdf_mem_copy(mon_mac, mon_adapter->mac_addr.bytes, QDF_MAC_ADDR_SIZE);
+		have_mon_mac = true;
+	}
+	nonce = g_cupid_inject_mac_nonce;
 	mutex_unlock(&g_cupid_inject_lock);
 
+	if (!hdd_ctx) {
+		hdd_err_rl("cupid_inject: no hdd_ctx");
+		return -EINVAL;
+	}
+
 	base_mac = wlan_hdd_get_intf_addr(hdd_ctx, QDF_STA_MODE);
-	if (!base_mac) {
-		hdd_err_rl("cupid_inject: no STA mac available");
+	if (have_mon_mac) {
+		mac[0] = (mon_mac[0] | 0x02) & 0xFE;
+		mac[1] = mon_mac[1];
+		mac[2] = mon_mac[2];
+		mac[3] = mon_mac[3];
+		mac[4] = mon_mac[4];
+		mac[5] = mon_mac[5] ^ 0x5A;
+	} else if (base_mac) {
+		qdf_mem_copy(mac, base_mac, QDF_MAC_ADDR_SIZE);
+		/* locally-administered unique MAC (avoid collision with real STA). */
+		mac[0] = (mac[0] | 0x02) & 0xFE;
+		mac[5] ^= 0x5A;
+	} else {
+		hdd_err_rl("cupid_inject: no STA/mac available");
 		return -EIO;
 	}
-	qdf_mem_copy(mac, base_mac, QDF_MAC_ADDR_SIZE);
-	/* locally-administered unique MAC (avoid collision with real STA). */
-	mac[0] = (mac[0] | 0x02) & 0xFE;
-	mac[5] ^= 0x5A;
-	if (mon_adapter->mac_addr.bytes[0] || mon_adapter->mac_addr.bytes[5]) {
-		mac[0] = (mon_adapter->mac_addr.bytes[0] | 0x02) & 0xFE;
-		mac[1] = mon_adapter->mac_addr.bytes[1];
-		mac[2] = mon_adapter->mac_addr.bytes[2];
-		mac[3] = mon_adapter->mac_addr.bytes[3];
-		mac[4] = mon_adapter->mac_addr.bytes[4];
-		mac[5] = mon_adapter->mac_addr.bytes[5] ^ 0x5A;
-	}
-	mac[4] ^= g_cupid_inject_mac_nonce;
+	mac[4] ^= nonce;
 
 	/* Process-context workqueue, not ndo_open/RTNL callback. Use normal
 	 * rtnl_held=false path so register_netdev() handles RTNL itself.
@@ -229,19 +258,26 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 			   ret, inj->vdev_id);
 		/* Opened but start failed: keep pointer for debug; do not route TX. */
 		mutex_lock(&g_cupid_inject_lock);
-		g_cupid_inject_adapter = inj;
-		g_cupid_inject_tx_vdev = 0xFF;
+		if (g_cupid_inject_mon_adapter == mon_adapter) {
+			g_cupid_inject_adapter = inj;
+			g_cupid_inject_tx_vdev = 0xFF;
+		}
 		mutex_unlock(&g_cupid_inject_lock);
 		return ret;
 	}
 
 	mutex_lock(&g_cupid_inject_lock);
-	if (!g_cupid_inject_want || !cupid_mon_inject_enable) {
-		/* Monitor went down while we were creating. Keep adapter but do
-		 * not route TX; next up can reuse or SSR can revive.
+	if (!g_cupid_inject_want || !cupid_mon_inject_enable ||
+	    g_cupid_inject_mon_adapter != mon_adapter) {
+		/* Monitor went down / mode changed while we were creating.
+		 * Keep adapter but do not route TX; next up can reuse or SSR can revive.
 		 */
-		g_cupid_inject_adapter = inj;
-		g_cupid_inject_tx_vdev = 0xFF;
+		if (g_cupid_inject_mon_adapter == mon_adapter || !g_cupid_inject_adapter)
+			g_cupid_inject_adapter = inj;
+		if (g_cupid_inject_mon_adapter != mon_adapter)
+			g_cupid_inject_tx_vdev = 0xFF;
+		else
+			g_cupid_inject_tx_vdev = 0xFF;
 		mutex_unlock(&g_cupid_inject_lock);
 		hdd_err_rl("cupid_inject: created but no longer wanted vdev_id=%u",
 			   inj->vdev_id);
@@ -268,11 +304,16 @@ static void cupid_mon_inject_work_fn(struct work_struct *work)
 		mutex_unlock(&g_cupid_inject_lock);
 		return;
 	}
+	/* Keep lock discipline simple: snapshot pointer, but all publication is
+	 * guarded by want/enable/adapter checks inside ensure(). */
 	mutex_unlock(&g_cupid_inject_lock);
 
 	ret = cupid_mon_ensure_inject_vdev(mon);
-	hdd_err_rl("cupid_inject: async ensure ret=%d inj_vdev=%u",
-		   ret, cupid_mon_get_inject_vdev_id());
+	/* Re-check before logging/publishing meaning: ensure() already refused
+	 * to publish when !want/!enable. */
+	hdd_err_rl("cupid_inject: async ensure ret=%d inj_vdev=%u want=%d",
+		   ret, cupid_mon_get_inject_vdev_id(),
+		   READ_ONCE(g_cupid_inject_want) ? 1 : 0);
 }
 static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 					      struct net_device *net_dev)
@@ -714,8 +755,9 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
     old_stop = """		if (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE)
 			cupid_mon_helper_stop();"""
     new_stop = """		if (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE) {
-			cupid_mon_helper_stop();
+			/* Disable inject routing/cancel async work first so no TX races teardown. */
 			cupid_mon_clear_inject_adapter();
+			cupid_mon_helper_stop();
 		}"""
     if old_stop in src:
         # no extern needed: static definition is emitted earlier (ops_replacement)
