@@ -115,6 +115,15 @@ static uint8_t cupid_mon_get_inject_vdev_id(void)
 	return id;
 }
 
+static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
+{
+	if (!mon_adapter)
+		return;
+	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_mon_adapter = mon_adapter;
+	mutex_unlock(&g_cupid_inject_lock);
+}
+
 static void cupid_mon_clear_inject_adapter(void)
 {
 	mutex_lock(&g_cupid_inject_lock);
@@ -464,6 +473,7 @@ static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);
 static uint8_t cupid_mon_get_inject_vdev_id(void);
 static void cupid_mon_clear_inject_adapter(void);
 static void cupid_mon_forget_inject_adapter(void);
+static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
 
 """
     if src.count(decl_anchor) == 1:
@@ -481,9 +491,7 @@ if "mon_tx: carrier_on" not in src:
 		 * Process context only. Default OFF (can hang on some FW).
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
-		mutex_lock(&g_cupid_inject_lock);
-		g_cupid_inject_mon_adapter = adapter;
-		mutex_unlock(&g_cupid_inject_lock);
+		cupid_mon_record_adapter(adapter);
 		hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
 			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);
 		if (adapter->vdev_id != 0xFF) {
@@ -643,6 +651,45 @@ if ("mon_tx: carrier_on" in src and
         print("OK: ex18a async inject hook already present in __hdd_mon_open")
     else:
         print("WARN: could not add ex18a inject hook to existing mon_open")
+
+# Upgrade: broken R2 manual-trigger inserted direct g_cupid_inject_lock use in
+# __hdd_mon_open before globals were declared. Replace with helper call.
+broken = """\t\tmutex_lock(&g_cupid_inject_lock);
+\t\tg_cupid_inject_mon_adapter = adapter;
+\t\tmutex_unlock(&g_cupid_inject_lock);
+\t\thdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+\t\t\t   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
+fixed = """\t\tcupid_mon_record_adapter(adapter);
+\t\thdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+\t\t\t   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
+if broken in src and "cupid_mon_record_adapter(adapter);" not in src.split("static int __hdd_mon_open")[1][:1200]:
+    src = src.replace(broken, fixed, 1)
+    print("OK: upgraded broken mon_open direct-mutex to cupid_mon_record_adapter()")
+# also ensure record_adapter function exists when inject globals exist
+if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)" not in src and "g_cupid_inject_mon_adapter" in src:
+    rec_def = r"""
+static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
+{
+	if (!mon_adapter)
+		return;
+	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_mon_adapter = mon_adapter;
+	mutex_unlock(&g_cupid_inject_lock);
+}
+"""
+    anchor = "static void cupid_mon_clear_inject_adapter(void)"
+    if anchor in src:
+        src = src.replace(anchor, rec_def + anchor, 1)
+        print("OK: inserted cupid_mon_record_adapter() definition")
+    else:
+        print("WARN: could not insert cupid_mon_record_adapter() definition")
+# ensure forward decl exists
+if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
+    src = src.replace(
+        "static void cupid_mon_forget_inject_adapter(void);",
+        "static void cupid_mon_forget_inject_adapter(void);\nstatic void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);",
+        1)
+    print("OK: inserted cupid_mon_record_adapter() forward decl")
 
 if "cupid_mon_helper_stop();" not in src:
     stop_anchor = "\terrno = hdd_stop_no_trans(net_dev);"
