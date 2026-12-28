@@ -24,6 +24,14 @@ jobs:
           path: ref-kernel
           fetch-depth: 1
 
+      - name: Restore cached kernel source (skip sync when pinned source unchanged)
+        id: cache-src
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ref-kernel/src
+          key: cupid-sm8450-src-v2-7d9349bab4a9ab8b6a4e1eb226a60a46968c6cb7-061410a787bb-21035f5a-8488cc7b-0e02eb51
+
       - name: Install host dependencies & repo launcher
         run: |
           export GITHUB_WORKSPACE="$PWD/ref-kernel"
@@ -31,14 +39,34 @@ jobs:
           bash ref-kernel/.github/scripts/02-install-repo-launcher.sh
 
       - name: Sync pinned Xiaomi SM8450 kernel (061410a787bb)
+        if: steps.cache-src.outputs.cache-hit != 'true'
         run: |
           export GITHUB_WORKSPACE="$PWD/ref-kernel"
           bash ref-kernel/.github/scripts/03-sync-xiaomi-sm8450-kernel-source.sh
 
       - name: Apply Droidspaces KABI patches & config (read-only ref)
+        if: steps.cache-src.outputs.cache-hit != 'true'
         run: |
           export GITHUB_WORKSPACE="$PWD/ref-kernel"
           bash ref-kernel/.github/scripts/04-apply-droidspaces-5-10-kabi-patches-and-config.sh
+
+      - name: Save kernel source cache
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ref-kernel/src
+          key: cupid-sm8450-src-v2-7d9349bab4a9ab8b6a4e1eb226a60a46968c6cb7-061410a787bb-21035f5a-8488cc7b-0e02eb51
+
+      - name: Restore build output cache (incremental rebuild)
+        id: cache-out
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: ref-kernel/src/out/msm-kernel-cupid
+          key: cupid-sm8450-out-v2-${{ hashFiles('ksu-repo/scripts/apply_mon_tx_patch.py') }}
+          restore-keys: |
+            cupid-sm8450-out-v2-
 
       - name: Apply Monitor Mgmt TX patch BEFORE building qca6490.ko
         run: |
@@ -51,6 +79,14 @@ jobs:
           export GITHUB_WORKSPACE="$PWD/ref-kernel"
           cd ref-kernel/src
           bash "$GITHUB_WORKSPACE/.github/scripts/05-build-xiaomi-12-cupid-kernel.sh"
+
+      - name: Save build output cache
+        if: success()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ref-kernel/src/out/msm-kernel-cupid
+          key: cupid-sm8450-out-v2-${{ hashFiles('ksu-repo/scripts/apply_mon_tx_patch.py') }}-${{ github.run_id }}
 
       - name: Hard-gate verify SCS (x18), CFI, KASAN & package KSU ZIP
         run: |
