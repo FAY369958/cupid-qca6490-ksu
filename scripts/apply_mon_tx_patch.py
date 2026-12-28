@@ -64,10 +64,47 @@ static uint8_t g_cupid_inject_mac_nonce;
 static bool g_cupid_inject_want;
 static void cupid_mon_inject_work_fn(struct work_struct *work);
 static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
-module_param_named(mon_inject_enable, cupid_mon_inject_enable, bool, 0644);
+
+static int cupid_mon_inject_enable_set(const char *val, const struct kernel_param *kp)
+{
+	bool enabled;
+	int ret;
+
+	ret = kstrtobool(val, &enabled);
+	if (ret)
+		return ret;
+	cupid_mon_inject_enable = enabled;
+	if (enabled) {
+		struct hdd_adapter *mon;
+
+		mutex_lock(&g_cupid_inject_lock);
+		mon = g_cupid_inject_mon_adapter;
+		g_cupid_inject_want = true;
+		mutex_unlock(&g_cupid_inject_lock);
+		if (mon) {
+			hdd_err_rl("cupid_inject: param enabled, scheduling async create mon_vdev=%u",
+				   mon->vdev_id);
+			schedule_work(&g_cupid_inject_work);
+		} else {
+			hdd_err_rl("cupid_inject: param enabled, will create when monitor opens");
+		}
+	} else {
+		cupid_mon_clear_inject_adapter();
+		hdd_err_rl("cupid_inject: param disabled, routing cleared");
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops cupid_mon_inject_enable_ops = {
+	.set = cupid_mon_inject_enable_set,
+	.get = param_get_bool,
+};
+
+module_param_cb(mon_inject_enable, &cupid_mon_inject_enable_ops,
+		&cupid_mon_inject_enable, 0644);
 MODULE_PARM_DESC(mon_inject_enable,
 		 "Create hidden STA inject vdev for monitor mgmt TX (0=off default, 1=on). "
-		 "Experimental/debug only: async create; may fail on some FW.");
+		 "Experimental/debug only: async create; write 1 AFTER monitor is up.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -444,14 +481,11 @@ if "mon_tx: carrier_on" not in src:
 		 * Process context only. Default OFF (can hang on some FW).
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
-		if (cupid_mon_inject_enable) {
-			cupid_mon_schedule_inject(adapter);
-			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
-				   adapter->vdev_id);
-		} else {
-			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
-				   adapter->vdev_id);
-		}
+		mutex_lock(&g_cupid_inject_lock);
+		g_cupid_inject_mon_adapter = adapter;
+		mutex_unlock(&g_cupid_inject_lock);
+		hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);
 		if (adapter->vdev_id != 0xFF) {
 \t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
 \t\t\tcdp_config_param_type vdev_param = {0};
