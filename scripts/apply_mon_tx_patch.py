@@ -58,6 +58,11 @@ static struct hdd_adapter *g_cupid_inject_adapter;
 uint8_t g_cupid_inject_tx_vdev = 0xFF; /* visible to WMA (same module) */
 static DEFINE_MUTEX(g_cupid_inject_lock);
 static uint8_t g_cupid_inject_mac_nonce;
+static bool cupid_mon_inject_enable;
+module_param_named(mon_inject_enable, cupid_mon_inject_enable, bool, 0644);
+MODULE_PARM_DESC(mon_inject_enable,
+		 "Create hidden STA inject vdev for monitor mgmt TX (0=off default, 1=on). "
+		 "Experimental: may hang/fail on some FW; enable only for debug.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -97,6 +102,8 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	uint8_t *base_mac;
 	int ret;
 
+	if (!cupid_mon_inject_enable)
+		return -EOPNOTSUPP;
 	if (!mon_adapter)
 		return -EINVAL;
 	hdd_ctx = WLAN_HDD_GET_CTX(mon_adapter);
@@ -322,13 +329,17 @@ if "mon_tx: carrier_on" not in src:
     old_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");"""
     new_open = """		hdd_err("hdd_wlan_start_modules() successful !");
 		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
-		 * Process context only. Failure is non-fatal (fallback to mon vdev).
+		 * Process context only. Default OFF (can hang on some FW).
+		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
-		{
+		if (cupid_mon_inject_enable) {
 			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
 			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
 				   __inj_ret, adapter->vdev_id,
 				   cupid_mon_get_inject_vdev_id());
+		} else {
+			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
+				   adapter->vdev_id);
 		}
 		if (adapter->vdev_id != 0xFF) {
 \t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
@@ -370,13 +381,17 @@ elif "cupid_inject: ensure_inject_vdev" not in src:
 		if (adapter->vdev_id != 0xFF) {"""
     inj_replace = """		hdd_err("hdd_wlan_start_modules() successful !");
 		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
-		 * Process context only. Failure is non-fatal (fallback to mon vdev).
+		 * Process context only. Default OFF (can hang on some FW).
+		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
-		{
+		if (cupid_mon_inject_enable) {
 			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
 			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
 				   __inj_ret, adapter->vdev_id,
 				   cupid_mon_get_inject_vdev_id());
+		} else {
+			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
+				   adapter->vdev_id);
 		}
 		if (adapter->vdev_id != 0xFF) {"""
     if inj_anchor in src:
@@ -462,13 +477,17 @@ if "mon_tx: carrier_on" in src and "cupid_inject: ensure_inject_vdev" not in src
 		if (adapter->vdev_id != 0xFF) {"""
     inj_replace = """		hdd_err("hdd_wlan_start_modules() successful !");
 		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
-		 * Process context only. Failure is non-fatal (fallback to mon vdev).
+		 * Process context only. Default OFF (can hang on some FW).
+		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
-		{
+		if (cupid_mon_inject_enable) {
 			int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
 			hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
 				   __inj_ret, adapter->vdev_id,
 				   cupid_mon_get_inject_vdev_id());
+		} else {
+			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
+				   adapter->vdev_id);
 		}
 		if (adapter->vdev_id != 0xFF) {"""
     if inj_anchor in src:
@@ -560,12 +579,14 @@ if "cupid_inject: SSR revive" not in src:
 				 * ensure_inject_vdev() recreates. Old adapter may leak
 				 * (rare SSR path) but avoids stale-vdev TX.
 				 */
-				cupid_mon_forget_inject_adapter();
-				{
-					int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-					hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
-						   __inj_ret, adapter->vdev_id,
-						   cupid_mon_get_inject_vdev_id());
+				if (cupid_mon_inject_enable) {
+					cupid_mon_forget_inject_adapter();
+					{
+						int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+						hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
+							   __inj_ret, adapter->vdev_id,
+							   cupid_mon_get_inject_vdev_id());
+					}
 				}
 				break;
 			}
@@ -580,12 +601,14 @@ if "cupid_inject: SSR revive" not in src:
 			 * ensure_inject_vdev() recreates. Old adapter may leak
 			 * (rare SSR path) but avoids stale-vdev TX.
 			 */
-			cupid_mon_forget_inject_adapter();
-			{
-				int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
-				hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
-					   __inj_ret, adapter->vdev_id,
-					   cupid_mon_get_inject_vdev_id());
+			if (cupid_mon_inject_enable) {
+				cupid_mon_forget_inject_adapter();
+				{
+					int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+					hdd_err_rl("cupid_inject: SSR revive ret=%d mon_vdev=%u inj_vdev=%u",
+						   __inj_ret, adapter->vdev_id,
+						   cupid_mon_get_inject_vdev_id());
+				}
 			}
 			break;"""
     if ssr_old in src:
