@@ -69,6 +69,9 @@ static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
 static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(g_cupid_inject_destroy_work, cupid_mon_inject_destroy_work_fn);
 #define CUPID_INJECT_IDLE_DESTROY_MS 3000
+static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(g_cupid_inject_keepalive_work, cupid_mon_inject_keepalive_work_fn);
+#define CUPID_INJECT_KEEPALIVE_MS 1000
 
 static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 {
@@ -78,6 +81,7 @@ static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 	/* Process context only (sysfs/con_mode/change paths). Safe to sync work. */
 	cancel_work_sync(&g_cupid_inject_work);
 	cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
+	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);
 	spin_lock_bh(&g_cupid_inject_lock);
 	g_cupid_inject_want = false;
 	g_cupid_inject_tx_vdev = 0xFF;
@@ -139,11 +143,14 @@ static int cupid_mon_inject_enable_set(const char *val, const struct kernel_para
 		else
 			hdd_err_rl("cupid_inject: param enabled (on-demand create when monitor TX starts)");
 	} else {
-		/* Process-context sysfs write: safe to fully destroy hidden STA vdev.
-		 * This prevents stale inject vdev from crashing con_mode 4->0 restore.
+		/* Clear routing only. T3c: alive+active TX stable for 60s, then reboot
+		 * after idle. T3e/T3f: destroy/restore also rebooted.
+		 * Keep vdev alive but unrouted; keepalive work stops when want/routing clear.
 		 */
-		cupid_mon_destroy_inject_adapter_process_ctx("param-disable");
-		hdd_err_rl("cupid_inject: param disabled, inject adapter destroyed");
+		cupid_mon_clear_inject_adapter();
+		cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
+		cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);
+		hdd_err_rl("cupid_inject: param disabled, routing cleared (no destroy, keepalive stopped)");
 	}
 	return 0;
 }
@@ -157,7 +164,8 @@ module_param_cb(mon_inject_enable, &cupid_mon_inject_enable_ops,
 		&cupid_mon_inject_enable, 0644);
 MODULE_PARM_DESC(mon_inject_enable,
 		 "Enable hidden STA inject vdev for monitor mgmt TX (1=on default, 0=off). "
-		 "Created on-demand on mgmt TX and auto-destroyed after idle to avoid delayed reboot; set 0 to force fallback/debug.");
+		 "Created on-demand on mgmt TX; no destroy (idle/destroy crash on cupid/QCA6490). "
+		 "Idle keepalive probe req keeps vdev active; set 0 clears routing/keepalive only.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -187,19 +195,19 @@ static void cupid_mon_clear_inject_adapter(void)
 	 * hdd_open_adapter/register_netdev, so syncing here can deadlock ->
 	 * watchdog reboot. Flags are enough: work checks want/enable/mon.
 	 *
-	 * Schedule async orphan destroy (process context) so the hidden STA vdev
-	 * does not remain alive and trigger delayed reboot on cupid/QCA6490.
+	 * Do NOT schedule async destroy on monitor down: on cupid/QCA6490 the
+	 * destroy path (hdd_stop/deinit/close hidden STA vdev) triggers delayed
+	 * reboot (T3b/T3c evidence). Clear routing only; keep adapter alive but
+	 * unrouted. Explicit destroy is attempted only on con_mode_change /
+	 * param-disable (process context) and may still be unsafe on this FW.
 	 */
-	bool need_destroy = false;
-
 	spin_lock_bh(&g_cupid_inject_lock);
 	g_cupid_inject_want = false;
 	g_cupid_inject_tx_vdev = 0xFF;
 	g_cupid_inject_mon_adapter = NULL;
-	need_destroy = (g_cupid_inject_adapter && !g_cupid_inject_destroying);
 	spin_unlock_bh(&g_cupid_inject_lock);
-	if (need_destroy)
-		mod_delayed_work(system_wq, &g_cupid_inject_destroy_work, 0);
+	cancel_delayed_work(&g_cupid_inject_destroy_work);
+	cancel_delayed_work(&g_cupid_inject_keepalive_work);
 }
 
 static void cupid_mon_forget_inject_adapter(void)
@@ -215,6 +223,7 @@ static void cupid_mon_forget_inject_adapter(void)
 	g_cupid_inject_tx_vdev = 0xFF;
 	g_cupid_inject_mac_nonce++;
 	spin_unlock_bh(&g_cupid_inject_lock);
+	cancel_delayed_work(&g_cupid_inject_keepalive_work);
 }
 
 static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
@@ -376,10 +385,102 @@ static void cupid_mon_inject_work_fn(struct work_struct *work)
 	hdd_err_rl("cupid_inject: async ensure ret=%d inj_vdev=%u want=%d",
 		   ret, cupid_mon_get_inject_vdev_id(),
 		   READ_ONCE(g_cupid_inject_want) ? 1 : 0);
-	/* Arm idle destroy in case TX stopped while create was in flight. */
-	if (READ_ONCE(g_cupid_inject_tx_vdev) != 0xFF)
-		mod_delayed_work(system_wq, &g_cupid_inject_destroy_work,
-				 msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS));
+	/* No idle auto-destroy: destroy path is unstable on cupid/QCA6490.
+	 * Vdev stays alive until explicit param-disable / con_mode change.
+	 */
+	if (ret == 0 && cupid_mon_get_inject_vdev_id() != 0xFF)
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+				      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
+}
+
+static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work)
+{
+	struct hdd_adapter *inj = NULL;
+	struct hdd_adapter *mon = NULL;
+	void *wma_ctx;
+	void *pkt = NULL;
+	uint8_t *buf = NULL;
+	uint8_t frame[26];
+	uint8_t tx_vdev_id;
+	uint8_t mon_vdev_id;
+	unsigned long last_tx;
+	unsigned long now = jiffies;
+	QDF_STATUS status;
+
+	if (!cupid_mon_inject_enable)
+		return;
+
+	spin_lock_bh(&g_cupid_inject_lock);
+	inj = g_cupid_inject_adapter;
+	mon = g_cupid_inject_mon_adapter;
+	tx_vdev_id = g_cupid_inject_tx_vdev;
+	last_tx = g_cupid_inject_last_tx_jiffies;
+	if (!g_cupid_inject_want || g_cupid_inject_destroying ||
+	    !inj || !mon || tx_vdev_id == 0xFF ||
+	    inj->magic != WLAN_HDD_ADAPTER_MAGIC) {
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return;
+	}
+	mon_vdev_id = mon->vdev_id;
+	if (time_before(now, last_tx + msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS))) {
+		unsigned long delay = last_tx + msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS) - now;
+		spin_unlock_bh(&g_cupid_inject_lock);
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work, delay);
+		return;
+	}
+	/* claim next slot to avoid TX bursts */
+	g_cupid_inject_last_tx_jiffies = now;
+	spin_unlock_bh(&g_cupid_inject_lock);
+
+	wma_ctx = cds_get_context(QDF_MODULE_ID_WMA);
+	if (!wma_ctx) {
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+				      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
+		return;
+	}
+
+	qdf_mem_zero(frame, sizeof(frame));
+	/* Probe request, broadcast DA/BSSID, wildcard SSID IE (harmless). */
+	frame[0] = 0x40; /* Frame Control: Probe Req */
+	frame[1] = 0x00;
+	/* Duration 0 */
+	/* DA broadcast */
+	frame[4] = 0xff; frame[5] = 0xff; frame[6] = 0xff;
+	frame[7] = 0xff; frame[8] = 0xff; frame[9] = 0xff;
+	/* SA: locally-administered fixed keepalive addr */
+	frame[10] = 0x02; frame[11] = 0x00; frame[12] = 0xc0;
+	frame[13] = 0xde; frame[14] = 0x01; frame[15] = 0x00;
+	/* BSSID broadcast */
+	frame[16] = 0xff; frame[17] = 0xff; frame[18] = 0xff;
+	frame[19] = 0xff; frame[20] = 0xff; frame[21] = 0xff;
+	/* seq ctrl = 0 */
+	/* SSID IE: tag=0 len=0 */
+	frame[24] = 0x00;
+	frame[25] = 0x00;
+
+	status = cds_packet_alloc(sizeof(frame), (void **)&buf, &pkt);
+	if (!QDF_IS_STATUS_SUCCESS(status) || !buf || !pkt) {
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+				      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
+		return;
+	}
+	qdf_mem_copy(buf, frame, sizeof(frame));
+	status = wma_tx_packet(wma_ctx, pkt, sizeof(frame),
+			       TXRX_FRM_802_11_MGMT, ANI_TXDIR_TODS,
+			       0, NULL, buf, NULL, NULL,
+			       0, mon_vdev_id, false, 0,
+			       0, 0);
+	if (!QDF_IS_STATUS_SUCCESS(status)) {
+		static unsigned long __last_ka_err;
+		if (time_after(jiffies, __last_ka_err + HZ)) {
+			hdd_err_rl("cupid_inject: keepalive tx status=%d tx_vdev=%u mon_vdev=%u",
+				   status, tx_vdev_id, mon_vdev_id);
+			__last_ka_err = jiffies;
+		}
+	}
+
+	mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+			      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
 }
 
 static void cupid_mon_inject_destroy_work_fn(struct work_struct *work)
@@ -511,9 +612,10 @@ static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 	kfree_skb(skb);
 
 	/* ex18a: prefer hidden non-monitor STA inject vdev.
-	 * On-demand: create inject vdev only when mgmt TX is attempted, and
-	 * auto-destroy after idle. This avoids a delayed reboot observed when
-	 * an idle hidden STA vdev stayed alive for ~10-30s.
+	 * On-demand: create inject vdev only when mgmt TX is attempted.
+	 * No destroy: T3b/T3c/T3e showed idle and destroy both trigger delayed
+	 * reboot on cupid/QCA6490, while active TX is stable.
+	 * Keep vdev alive and send periodic keepalive probe req while routed.
 	 * Keep monitor vdev as fallback while inject vdev is being created.
 	 */
 	tx_vdev_id = adapter->vdev_id;
@@ -521,28 +623,31 @@ static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 		uint8_t inj = 0xFF;
 
 		if (cupid_mon_inject_enable) {
-			bool need_create = false;
+			bool need_work = false;
 
 			spin_lock_bh(&g_cupid_inject_lock);
 			g_cupid_inject_mon_adapter = adapter;
 			g_cupid_inject_want = true;
 			g_cupid_inject_last_tx_jiffies = jiffies;
 			inj = g_cupid_inject_tx_vdev;
-			if (inj == 0xFF && !g_cupid_inject_adapter && !g_cupid_inject_destroying)
-				need_create = true;
+			/* Create if missing, or republish a cached adapter when routing was
+			 * cleared (mon down/con_mode) but the adapter was intentionally kept
+			 * alive because destroy path crashes on cupid/QCA6490 (T3b/T3c).
+			 */
+			if (inj == 0xFF && !g_cupid_inject_destroying)
+				need_work = true;
 			spin_unlock_bh(&g_cupid_inject_lock);
 
-			if (need_create)
+			if (need_work)
 				schedule_work(&g_cupid_inject_work);
-			/* Refresh idle auto-destroy (process context). */
-			mod_delayed_work(system_wq, &g_cupid_inject_destroy_work,
-					 msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS));
 		} else {
 			inj = cupid_mon_get_inject_vdev_id();
 		}
 
 		if (inj != 0xFF) {
 			tx_vdev_id = inj;
+			mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+					      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
 		} else {
 			static unsigned long __last_noinj_log;
 			if (time_after(jiffies, __last_noinj_log + HZ)) {
@@ -616,9 +721,10 @@ else:
 				   adapter->vdev_id);
 	}"""
     new_xmit = """	/* ex18a: prefer hidden non-monitor STA inject vdev.
-	 * On-demand: create inject vdev only when mgmt TX is attempted, and
-	 * auto-destroy after idle. This avoids a delayed reboot observed when
-	 * an idle hidden STA vdev stayed alive for ~10-30s.
+	 * On-demand: create inject vdev only when mgmt TX is attempted.
+	 * No idle auto-destroy: T3b/T3c showed destroy path
+	 * (hdd_stop/deinit/close) triggers delayed reboot on cupid/QCA6490,
+	 * while keeping vdev alive was stable for 90s+ active TX.
 	 * Keep monitor vdev as fallback while inject vdev is being created.
 	 */
 	tx_vdev_id = adapter->vdev_id;
@@ -626,22 +732,23 @@ else:
 		uint8_t inj = 0xFF;
 
 		if (cupid_mon_inject_enable) {
-			bool need_create = false;
+			bool need_work = false;
 
 			spin_lock_bh(&g_cupid_inject_lock);
 			g_cupid_inject_mon_adapter = adapter;
 			g_cupid_inject_want = true;
 			g_cupid_inject_last_tx_jiffies = jiffies;
 			inj = g_cupid_inject_tx_vdev;
-			if (inj == 0xFF && !g_cupid_inject_adapter && !g_cupid_inject_destroying)
-				need_create = true;
+			/* Create if missing, or republish a cached adapter when routing was
+			 * cleared (mon down/con_mode) but the adapter was intentionally kept
+			 * alive because destroy path crashes on cupid/QCA6490 (T3b/T3c).
+			 */
+			if (inj == 0xFF && !g_cupid_inject_destroying)
+				need_work = true;
 			spin_unlock_bh(&g_cupid_inject_lock);
 
-			if (need_create)
+			if (need_work)
 				schedule_work(&g_cupid_inject_work);
-			/* Refresh idle auto-destroy (process context). */
-			mod_delayed_work(system_wq, &g_cupid_inject_destroy_work,
-					 msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS));
 		} else {
 			inj = cupid_mon_get_inject_vdev_id();
 		}
@@ -657,7 +764,7 @@ else:
 			}
 		}
 	}"""
-    if old_xmit in src and "on-demand: create inject vdev only when mgmt TX is attempted" not in src:
+    if old_xmit in src and "on-demand: create inject vdev only when mgmt TX is attempted" not in src and "cupid_mon_inject_keepalive_work_fn" not in src:
         src = src.replace(old_xmit, new_xmit, 1)
         print("OK: upgraded mon xmit to on-demand inject vdev create/destroy")
 
@@ -915,7 +1022,10 @@ if "g_cupid_inject_destroy_work" not in src and "g_cupid_inject_work" in src:
         "static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);\n"
         "static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);\n"
         "static DECLARE_DELAYED_WORK(g_cupid_inject_destroy_work, cupid_mon_inject_destroy_work_fn);\n"
-        "#define CUPID_INJECT_IDLE_DESTROY_MS 3000",
+        "#define CUPID_INJECT_IDLE_DESTROY_MS 3000\n"
+        "static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work);\n"
+        "static DECLARE_DELAYED_WORK(g_cupid_inject_keepalive_work, cupid_mon_inject_keepalive_work_fn);\n"
+        "#define CUPID_INJECT_KEEPALIVE_MS 1000",
         1)
     # also add in decl area
     src = src.replace(
@@ -931,126 +1041,6 @@ if "g_cupid_inject_destroying" not in src and "g_cupid_inject_want" in src:
         1)
     print("OK: added g_cupid_inject_destroying")
 
-# Upgrade: replace old inject work fn with idle-destroy-aware version.
-old_work = r"""static void cupid_mon_inject_work_fn(struct work_struct *work)
-{
-	struct hdd_adapter *mon;
-	int ret;
-
-	if (!cupid_mon_inject_enable)
-		return;
-	spin_lock_bh(&g_cupid_inject_lock);
-	mon = g_cupid_inject_mon_adapter;
-	if (!g_cupid_inject_want || !mon) {
-		spin_unlock_bh(&g_cupid_inject_lock);
-		return;
-	}
-	/* Keep lock discipline simple: snapshot pointer, but all publication is
-	 * guarded by want/enable/adapter checks inside ensure(). */
-	spin_unlock_bh(&g_cupid_inject_lock);
-
-	ret = cupid_mon_ensure_inject_vdev(mon);
-	/* Re-check before logging/publishing meaning: ensure() already refused
-	 * to publish when !want/!enable. */
-	hdd_err_rl("cupid_inject: async ensure ret=%d inj_vdev=%u want=%d",
-		   ret, cupid_mon_get_inject_vdev_id(),
-		   READ_ONCE(g_cupid_inject_want) ? 1 : 0);
-}"""
-new_work = r"""static void cupid_mon_inject_work_fn(struct work_struct *work)
-{
-	struct hdd_adapter *mon;
-	int ret;
-
-	if (!cupid_mon_inject_enable)
-		return;
-	spin_lock_bh(&g_cupid_inject_lock);
-	mon = g_cupid_inject_mon_adapter;
-	if (!g_cupid_inject_want || !mon) {
-		spin_unlock_bh(&g_cupid_inject_lock);
-		return;
-	}
-	/* Keep lock discipline simple: snapshot pointer, but all publication is
-	 * guarded by want/enable/adapter checks inside ensure(). */
-	spin_unlock_bh(&g_cupid_inject_lock);
-
-	ret = cupid_mon_ensure_inject_vdev(mon);
-	/* Re-check before logging/publishing meaning: ensure() already refused
-	 * to publish when !want/!enable. */
-	hdd_err_rl("cupid_inject: async ensure ret=%d inj_vdev=%u want=%d",
-		   ret, cupid_mon_get_inject_vdev_id(),
-		   READ_ONCE(g_cupid_inject_want) ? 1 : 0);
-	/* Arm idle destroy in case TX stopped while create was in flight. */
-	if (READ_ONCE(g_cupid_inject_tx_vdev) != 0xFF)
-		mod_delayed_work(system_wq, &g_cupid_inject_destroy_work,
-				 msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS));
-}
-
-static void cupid_mon_inject_destroy_work_fn(struct work_struct *work)
-{
-	struct hdd_adapter *inj = NULL;
-	struct hdd_context *hdd_ctx = NULL;
-	bool orphan = false;
-
-	spin_lock_bh(&g_cupid_inject_lock);
-	inj = g_cupid_inject_adapter;
-	if (!inj) {
-		spin_unlock_bh(&g_cupid_inject_lock);
-		return;
-	}
-	/* Orphan: routing cleared (mon down/mode change) but adapter still alive.
-	 * Destroy it to avoid delayed reboot from stale hidden STA vdev.
-	 */
-	if (g_cupid_inject_tx_vdev == 0xFF && !g_cupid_inject_want) {
-		orphan = true;
-	} else if (g_cupid_inject_tx_vdev == 0xFF) {
-		/* No active routing, but want may still be set; wait for TX or
-		 * explicit disable/con_mode destroy.
-		 */
-		spin_unlock_bh(&g_cupid_inject_lock);
-		return;
-	} else if (time_before(jiffies, g_cupid_inject_last_tx_jiffies +
-			 msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS))) {
-		unsigned long delay = g_cupid_inject_last_tx_jiffies +
-			msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS) - jiffies;
-		spin_unlock_bh(&g_cupid_inject_lock);
-		schedule_delayed_work(&g_cupid_inject_destroy_work, delay);
-		return;
-	}
-	/* Keep monitor adapter/want for idle-destroy case so next TX can
-	 * recreate on demand. For orphan case, routing is already cleared.
-	 */
-	g_cupid_inject_adapter = NULL;
-	g_cupid_inject_tx_vdev = 0xFF;
-	g_cupid_inject_destroying = true;
-	if (!orphan) {
-		/* keep want/mon_adapter as-is */
-	} else {
-		/* orphan: ensure no stale routing */
-		g_cupid_inject_want = false;
-	}
-	spin_unlock_bh(&g_cupid_inject_lock);
-
-	if (inj->magic == WLAN_HDD_ADAPTER_MAGIC) {
-		hdd_ctx = WLAN_HDD_GET_CTX(inj);
-		hdd_err_rl("cupid_inject: %s: stopping hidden STA vdev_id=%u",
-			   orphan ? "orphan destroy" : "idle destroy",
-			   inj->vdev_id);
-		if (hdd_ctx) {
-			hdd_stop_adapter(hdd_ctx, inj);
-			hdd_deinit_adapter(hdd_ctx, inj, false);
-			hdd_close_adapter(hdd_ctx, inj, false);
-			hdd_err_rl("cupid_inject: %s: done",
-				   orphan ? "orphan destroy" : "idle destroy");
-		}
-	}
-	spin_lock_bh(&g_cupid_inject_lock);
-	g_cupid_inject_destroying = false;
-	spin_unlock_bh(&g_cupid_inject_lock);
-}"""
-if old_work in src and "cupid_mon_inject_destroy_work_fn" not in src:
-    src = src.replace(old_work, new_work, 1)
-    print("OK: upgraded inject work fn with idle destroy")
-
 # Upgrade destroy() to cancel delayed work too.
 old_destroy = """	/* Process context only (sysfs/con_mode/change paths). Safe to sync work. */
 	cancel_work_sync(&g_cupid_inject_work);
@@ -1058,6 +1048,7 @@ old_destroy = """	/* Process context only (sysfs/con_mode/change paths). Safe to
 new_destroy = """	/* Process context only (sysfs/con_mode/change paths). Safe to sync work. */
 	cancel_work_sync(&g_cupid_inject_work);
 	cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
+	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);
 	spin_lock_bh(&g_cupid_inject_lock);"""
 if old_destroy in src:
     src = src.replace(old_destroy, new_destroy)
@@ -1141,6 +1132,7 @@ static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 	/* Process context only (sysfs/con_mode/change paths). Safe to sync work. */
 	cancel_work_sync(&g_cupid_inject_work);
 	cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
+	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);
 	spin_lock_bh(&g_cupid_inject_lock);
 	g_cupid_inject_want = false;
 	g_cupid_inject_tx_vdev = 0xFF;
@@ -1189,11 +1181,15 @@ old_set = """	} else {
 		hdd_err_rl("cupid_inject: param disabled, routing cleared");
 	}"""
 new_set = """	} else {
-		/* Process-context sysfs write: safe to fully destroy hidden STA vdev.
-		 * This prevents stale inject vdev from crashing con_mode 4->0 restore.
+		/* Clear routing only. T3c: alive+active TX stable for 60s, then reboot
+		 * after idle. T3b: rebooted ~0-2s after last TX (idle-destroy window).
+		 * Destroy path is also suspect. For diagnosis keep vdev alive but
+		 * unrouted; no auto/explicit destroy in this build.
 		 */
-		cupid_mon_destroy_inject_adapter_process_ctx("param-disable");
-		hdd_err_rl("cupid_inject: param disabled, inject adapter destroyed");
+		cupid_mon_clear_inject_adapter();
+		cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
+		cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);
+		hdd_err_rl("cupid_inject: param disabled, routing cleared (no destroy, keepalive stopped)");
 	}"""
 if old_set in src and "cupid_mon_destroy_inject_adapter_process_ctx(\"param-disable\")" not in src:
     src = src.replace(old_set, new_set, 1)
@@ -1308,10 +1304,14 @@ if "cupid_mon_destroy_inject_adapter_process_ctx(\"con_mode_change\");" not in s
 
 	hdd_info("Driver mode changing to %d", next_mode);
 
-	/* Destroy hidden monitor inject STA vdev before mode teardown.
-	 * Leaving it alive across monitor->normal (4->0) caused watchdog reboot.
+	/* Clear inject vdev routing before mode teardown.
+	 * T3c: alive+active TX stable 60s, reboot after idle.
+	 * T3b: reboot near idle-destroy window.
+	 * Keep vdev alive-but-unrouted (no destroy) for diagnosis.
 	 */
-	cupid_mon_destroy_inject_adapter_process_ctx("con_mode_change");"""
+	cupid_mon_clear_inject_adapter();
+	cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
+	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);"""
     if mode_anchor in src:
         src = src.replace(mode_anchor, mode_replace, 1)
         print("OK: added inject-vdev destroy in __hdd_driver_mode_change")
