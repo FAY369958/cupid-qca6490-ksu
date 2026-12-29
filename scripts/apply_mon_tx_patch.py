@@ -103,8 +103,8 @@ static const struct kernel_param_ops cupid_mon_inject_enable_ops = {
 module_param_cb(mon_inject_enable, &cupid_mon_inject_enable_ops,
 		&cupid_mon_inject_enable, 0644);
 MODULE_PARM_DESC(mon_inject_enable,
-		 "Create hidden STA inject vdev for monitor mgmt TX (0=off default, 1=on). "
-		 "Experimental/debug only: async create; write 1 AFTER monitor is up.");
+		 "Create hidden STA inject vdev for monitor mgmt TX (1=on default, 0=off). "
+		 "Auto-schedules async create when monitor opens; disable only for debug.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -448,13 +448,28 @@ else:
 
 
 # Upgrade: old decl block may miss cupid_mon_inject_enable forward decl.
-if "/* cupid ex18a forward decls" in src and "static bool cupid_mon_inject_enable;" not in src.split("/* cupid ex18a forward decls",1)[1].split("struct hdd_adapter *hdd_open_adapter")[0]:
-    src = src.replace(
-        "/* cupid ex18a forward decls (defs placed near mon ops) */\n",
-        "/* cupid ex18a forward decls (defs placed near mon ops) */\n"
-        "static bool cupid_mon_inject_enable;\n",
-        1)
-    print("OK: added missing cupid_mon_inject_enable forward decl")
+# Upgrade: existing source may have decl without default-true initializer or duplicate decl.
+if "/* cupid ex18a forward decls" in src:
+    _decl_block = src.split("/* cupid ex18a forward decls",1)[1].split("struct hdd_adapter *hdd_open_adapter")[0]
+    if "static bool cupid_mon_inject_enable = true;" not in _decl_block:
+        if "static bool cupid_mon_inject_enable;" in _decl_block:
+            src = src.replace(
+                "static bool cupid_mon_inject_enable;",
+                "static bool cupid_mon_inject_enable = true;",
+                1)
+            print("OK: upgraded cupid_mon_inject_enable default to true")
+        else:
+            src = src.replace(
+                "/* cupid ex18a forward decls (defs placed near mon ops) */\n",
+                "/* cupid ex18a forward decls (defs placed near mon ops) */\n"
+                "static bool cupid_mon_inject_enable = true;\n",
+                1)
+            print("OK: added missing cupid_mon_inject_enable forward decl")
+    # dedupe accidental duplicate decl line
+    dup = "static bool cupid_mon_inject_enable = true;\nstatic bool cupid_mon_inject_enable = true;\n"
+    if dup in src:
+        src = src.replace(dup, "static bool cupid_mon_inject_enable = true;\n", 1)
+        print("OK: deduped cupid_mon_inject_enable decl")
 # Ensure workqueue include present for async inject.
 if "#include <linux/workqueue.h>" not in src:
     inc_anchor = '#include <linux/etherdevice.h>'
@@ -501,7 +516,7 @@ if "/* cupid ex18a forward decls" not in src:
                     print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
-static bool cupid_mon_inject_enable;
+static bool cupid_mon_inject_enable = true;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
 				     const char *iface_name,
@@ -533,8 +548,14 @@ if "mon_tx: carrier_on" not in src:
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
 		cupid_mon_record_adapter(adapter);
-		hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
-			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);
+		if (cupid_mon_inject_enable) {
+			cupid_mon_schedule_inject(adapter);
+			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_enable=1) mon_vdev=%u",
+				   adapter->vdev_id);
+		} else {
+			hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=0) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+				   adapter->vdev_id);
+		}
 		if (adapter->vdev_id != 0xFF) {
 \t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
 \t\t\tcdp_config_param_type vdev_param = {0};
@@ -590,8 +611,10 @@ elif "cupid_inject: ensure_inject_vdev" not in src:
     if inj_anchor in src:
         src = src.replace(inj_anchor, inj_replace, 1)
         print("OK: added cupid inject ensure hook to existing mon_open patch")
-    else:
+    elif "cupid_mon_schedule_inject(adapter);" not in src and "cupid_mon_ensure_inject_vdev" not in src:
         print("WARN: could not add cupid inject ensure hook (anchor not found)")
+    else:
+        print("INFO: cupid inject ensure path already present (auto-schedule)")
 elif "mon_tx: raw_encap" not in src:
     # Upgrade already-patched source tree: inject raw encap before carrier_on.
     carrier_anchor = """\t\tif (adapter->vdev_id != 0xFF) {
@@ -688,6 +711,27 @@ if ("mon_tx: carrier_on" in src and
     if inj_anchor in src:
         src = src.replace(inj_anchor, inj_replace, 1)
         print("OK: upgraded existing __hdd_mon_open with ex18a inject ensure hook")
+    elif "cupid_mon_schedule_inject(adapter);" in src and "auto-scheduled inject create" in src:
+        print("OK: ex18a async inject hook already present in __hdd_mon_open")
+    elif "cupid_mon_record_adapter(adapter);" in src and "write mon_inject_enable=1 to schedule" in src and "cupid_mon_schedule_inject(adapter);" not in src.split("static int __hdd_mon_open")[1].split("hdd_wlan_start_modules")[0]:
+        # Upgrade: old hook only recorded adapter (default off manual). Add auto-schedule.
+        old_manual = """		cupid_mon_record_adapter(adapter);
+		hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
+        new_auto = """		cupid_mon_record_adapter(adapter);
+		if (cupid_mon_inject_enable) {
+			cupid_mon_schedule_inject(adapter);
+			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_enable=1) mon_vdev=%u",
+				   adapter->vdev_id);
+		} else {
+			hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=0) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+				   adapter->vdev_id);
+		}"""
+        if old_manual in src:
+            src = src.replace(old_manual, new_auto, 1)
+            print("OK: upgraded mon_open hook to auto-schedule inject vdev")
+        else:
+            print("WARN: could not auto-upgrade mon_open hook to auto-schedule")
     elif "cupid_mon_schedule_inject(adapter);" in src or "cupid_mon_record_adapter(adapter);" in src:
         print("OK: ex18a async inject hook already present in __hdd_mon_open")
     else:
@@ -1590,12 +1634,21 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\tstruct wlan_objmgr_vdev *tx_vdev = iface->vdev;\n"
         "\t\t\textern uint8_t g_cupid_inject_tx_vdev;\n"
         "\n"
-        "\t\t\t/* Prefer hidden STA inject vdev created by HDD (ex18a). */\n"
-        "\t\t\tif (g_cupid_inject_tx_vdev != 0xFF &&\n"
-        "\t\t\t    g_cupid_inject_tx_vdev < wma_handle->max_bssid &&\n"
-        "\t\t\t    wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev) {\n"
-        "\t\t\t\ttx_vdev_id = g_cupid_inject_tx_vdev;\n"
-        "\t\t\t\ttx_vdev = wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev;\n"
+        "\t\t\t/* Prefer hidden STA inject vdev created by HDD (ex18a).\n"
+        "\t\t\t * Dynamic channel: monitor iface->ch_freq (never hardcoded).\n"
+        "\t\t\t * No sleep here: this path can run in softirq context.\n"
+        "\t\t\t */\n"
+        "\t\t\t{\n"
+        "\t\t\t\tuint8_t __inj = READ_ONCE(g_cupid_inject_tx_vdev);\n"
+        "\t\t\t\tif (__inj != 0xFF &&\n"
+        "\t\t\t\t    __inj < wma_handle->max_bssid &&\n"
+        "\t\t\t\t    wma_handle->interfaces[__inj].vdev) {\n"
+        "\t\t\t\t\ttx_vdev_id = __inj;\n"
+        "\t\t\t\t\ttx_vdev = wma_handle->interfaces[__inj].vdev;\n"
+        "\t\t\t\t} else {\n"
+        "\t\t\t\t\twma_err_rl(\"mon_tx: inject vdev not ready, fallback mon_vdev=%u freq=%u (enable mon_inject_enable/default on and wait after monitor up)\",\n"
+        "\t\t\t\t\t\t   vdev_id, mgmt_param.chanfreq);\n"
+        "\t\t\t\t}\n"
         "\t\t\t}\n"
         "\n"
         "\t\t\tif (!READ_ONCE(g_cupid_mon.initialized)) {\n"
@@ -1626,11 +1679,24 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\t * MGMT_TX_USE_INCORRECT_KEY for FW to accept monitor/helper mgmt TX.\n"
         "\t\t\t * Without this flag FW returns TX_COMP status=1 (DISCARD).\n"
         "\t\t\t * Channel is dynamic (monitor chanfreq above), never hardcoded.\n"
+        "\t\t\t *\n"
+        "\t\t\t * Stryker/aireplay often send DIRECTED deauth (-c <STA>).\n"
+        "\t\t\t * 6490 FW rejects unicast deauth on this no-peer inject STA vdev\n"
+        "\t\t\t * (status=1). Broadcast deauth is proven to work and disconnects.\n"
+        "\t\t\t * Rewrite unicast RA(addr1) to broadcast for deauth/disassoc only.\n"
         "\t\t\t */\n"
         "\t\t\t{\n"
-        "\t\t\t\tconst uint8_t *__fc = (const uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);\n"
-        "\t\t\t\tif (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0))\n"
+        "\t\t\t\tuint8_t *__fc = (uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);\n"
+        "\t\t\t\tif (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0)) {\n"
         "\t\t\t\t\twmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;\n"
+        "\t\t\t\t\tif (frmLen >= 10 && !(__fc[4] == 0xff && __fc[5] == 0xff &&\n"
+        "\t\t\t\t\t    __fc[6] == 0xff && __fc[7] == 0xff &&\n"
+        "\t\t\t\t\t    __fc[8] == 0xff && __fc[9] == 0xff)) {\n"
+        "\t\t\t\t\t\twma_err_rl(\"mon_tx: rewrite directed deauth/disassoc to broadcast (Stryker compat)\");\n"
+        "\t\t\t\t\t\t__fc[4] = 0xff; __fc[5] = 0xff; __fc[6] = 0xff;\n"
+        "\t\t\t\t\t\t__fc[7] = 0xff; __fc[8] = 0xff; __fc[9] = 0xff;\n"
+        "\t\t\t\t\t}\n"
+        "\t\t\t\t}\n"
         "\t\t\t}\n"
         "\t\t\tif (!wmi_p.qdf_ctx) {\n"
         "\t\t\t\tstatus = QDF_STATUS_E_INVAL;\n"
@@ -1685,11 +1751,24 @@ else:
 			 * MGMT_TX_USE_INCORRECT_KEY for FW to accept monitor/helper mgmt TX.
 			 * Without this flag FW returns TX_COMP status=1 (DISCARD).
 			 * Channel is dynamic (monitor chanfreq above), never hardcoded.
+			 *
+			 * Stryker/aireplay often send DIRECTED deauth (-c <STA>).
+			 * 6490 FW rejects unicast deauth on this no-peer inject STA vdev
+			 * (status=1). Broadcast deauth is proven to work and disconnects.
+			 * Rewrite unicast RA(addr1) to broadcast for deauth/disassoc only.
 			 */
 			{
-				const uint8_t *__fc = (const uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
-				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0))
+				uint8_t *__fc = (uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0)) {
 					wmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
+					if (frmLen >= 10 && !(__fc[4] == 0xff && __fc[5] == 0xff &&
+					    __fc[6] == 0xff && __fc[7] == 0xff &&
+					    __fc[8] == 0xff && __fc[9] == 0xff)) {
+						wma_err_rl("mon_tx: rewrite directed deauth/disassoc to broadcast (Stryker compat)");
+						__fc[4] = 0xff; __fc[5] = 0xff; __fc[6] = 0xff;
+						__fc[7] = 0xff; __fc[8] = 0xff; __fc[9] = 0xff;
+					}
+				}
 			}
 			if (!wmi_p.qdf_ctx) {
 				status = QDF_STATUS_E_INVAL;
@@ -1718,9 +1797,17 @@ else:
                 """			wmi_p.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
 			/* 6490/peach_v2 proven (oplus 0013): deauth/disassoc need WRONG_KEY flag. */
 			{
-				const uint8_t *__fc = (const uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
-				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0))
+				uint8_t *__fc = (uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0)) {
 					wmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
+					if (frmLen >= 10 && !(__fc[4] == 0xff && __fc[5] == 0xff &&
+					    __fc[6] == 0xff && __fc[7] == 0xff &&
+					    __fc[8] == 0xff && __fc[9] == 0xff)) {
+						wma_err_rl("mon_tx: rewrite directed deauth/disassoc to broadcast (Stryker compat)");
+						__fc[4] = 0xff; __fc[5] = 0xff; __fc[6] = 0xff;
+						__fc[7] = 0xff; __fc[8] = 0xff; __fc[9] = 0xff;
+					}
+				}
 			}
 			if (!wmi_p.qdf_ctx) {""")
             if old_tf2 in wma_src:
@@ -1729,6 +1816,63 @@ else:
                 print("OK: upgraded wma_data.c nopeer TX with MGMT_TX_USE_INCORRECT_KEY (iface->vdev path)")
             else:
                 print("WARN: could not auto-upgrade tx_flags for existing nopeer block")
+    # Upgrade: Stryker/aireplay directed deauth (-c STA) is rejected by 6490 FW
+    # on no-peer inject STA vdev (TX_COMP status=1). Broadcast deauth is proven.
+    # Rewrite RA(addr1) to broadcast for deauth/disassoc only; dynamic channel.
+    if "rewrite directed deauth/disassoc to broadcast" not in wma_src and "MGMT_TX_USE_INCORRECT_KEY" in wma_src:
+        old_rw = """			/* 6490/peach_v2 proven (oplus 0013/0008): deauth/disassoc need
+			 * MGMT_TX_USE_INCORRECT_KEY for FW to accept monitor/helper mgmt TX.
+			 * Without this flag FW returns TX_COMP status=1 (DISCARD).
+			 * Channel is dynamic (monitor chanfreq above), never hardcoded.
+			 *
+			 * Stryker/aireplay often send DIRECTED deauth (-c <STA>).
+			 * 6490 FW rejects unicast deauth on this no-peer inject STA vdev
+			 * (status=1). Broadcast deauth is proven to work and disconnects.
+			 * Rewrite unicast RA(addr1) to broadcast for deauth/disassoc only.
+			 */
+			{
+				uint8_t *__fc = (uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0)) {
+					wmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
+					if (frmLen >= 10 && !(__fc[4] == 0xff && __fc[5] == 0xff &&
+					    __fc[6] == 0xff && __fc[7] == 0xff &&
+					    __fc[8] == 0xff && __fc[9] == 0xff)) {
+						wma_err_rl("mon_tx: rewrite directed deauth/disassoc to broadcast (Stryker compat)");
+						__fc[4] = 0xff; __fc[5] = 0xff; __fc[6] = 0xff;
+						__fc[7] = 0xff; __fc[8] = 0xff; __fc[9] = 0xff;
+					}
+				}
+			}"""
+        new_rw = """			/* 6490/peach_v2 proven (oplus 0013/0008): deauth/disassoc need
+			 * MGMT_TX_USE_INCORRECT_KEY for FW to accept monitor/helper mgmt TX.
+			 * Without this flag FW returns TX_COMP status=1 (DISCARD).
+			 * Channel is dynamic (monitor chanfreq above), never hardcoded.
+			 *
+			 * Stryker/aireplay often send DIRECTED deauth (-c <STA>).
+			 * 6490 FW rejects unicast deauth on this no-peer inject STA vdev
+			 * (status=1). Broadcast deauth is proven to work and disconnects.
+			 * Rewrite unicast RA(addr1) to broadcast for deauth/disassoc only.
+			 */
+			{
+				uint8_t *__fc = (uint8_t *)qdf_nbuf_data((qdf_nbuf_t)tx_frame);
+				if (__fc && frmLen >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0)) {
+					wmi_p.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
+					if (frmLen >= 10 && !(__fc[4] == 0xff && __fc[5] == 0xff &&
+					    __fc[6] == 0xff && __fc[7] == 0xff &&
+					    __fc[8] == 0xff && __fc[9] == 0xff)) {
+						wma_err_rl("mon_tx: rewrite directed deauth/disassoc to broadcast (Stryker compat)");
+						__fc[4] = 0xff; __fc[5] = 0xff; __fc[6] = 0xff;
+						__fc[7] = 0xff; __fc[8] = 0xff; __fc[9] = 0xff;
+					}
+				}
+			}"""
+        if old_rw in wma_src:
+            wma_src = wma_src.replace(old_rw, new_rw, 1)
+            upgraded = True
+            print("OK: upgraded wma_data.c directed-deauth->broadcast rewrite for Stryker compat")
+        else:
+            print("WARN: could not auto-upgrade directed-deauth broadcast rewrite")
+
     # Upgrade ex18a: route peerless mgmt TX through hidden STA inject vdev
     # (g_cupid_inject_tx_vdev exported by HDD) instead of monitor vdev.
     if "g_cupid_inject_tx_vdev" not in wma_src:
@@ -1849,12 +1993,21 @@ else:
 			struct wlan_objmgr_vdev *tx_vdev = iface->vdev;
 			extern uint8_t g_cupid_inject_tx_vdev;
 
-			/* Prefer hidden STA inject vdev created by HDD (ex18a). */
-			if (g_cupid_inject_tx_vdev != 0xFF &&
-			    g_cupid_inject_tx_vdev < wma_handle->max_bssid &&
-			    wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev) {
-				tx_vdev_id = g_cupid_inject_tx_vdev;
-				tx_vdev = wma_handle->interfaces[g_cupid_inject_tx_vdev].vdev;
+			/* Prefer hidden STA inject vdev created by HDD (ex18a).
+			 * Dynamic channel: monitor iface->ch_freq (never hardcoded).
+			 * No sleep here: this path can run in softirq context.
+			 */
+			{
+				uint8_t __inj = READ_ONCE(g_cupid_inject_tx_vdev);
+				if (__inj != 0xFF &&
+				    __inj < wma_handle->max_bssid &&
+				    wma_handle->interfaces[__inj].vdev) {
+					tx_vdev_id = __inj;
+					tx_vdev = wma_handle->interfaces[__inj].vdev;
+				} else {
+					wma_err_rl("mon_tx: inject vdev not ready, fallback mon_vdev=%u freq=%u (enable mon_inject_enable/default on and wait after monitor up)",
+						   vdev_id, mgmt_param.chanfreq);
+				}
 			}
 
 			if (!READ_ONCE(g_cupid_mon.initialized)) {
