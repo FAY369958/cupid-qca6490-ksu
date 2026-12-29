@@ -65,6 +65,44 @@ static bool g_cupid_inject_want;
 static void cupid_mon_inject_work_fn(struct work_struct *work);
 static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
 
+static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
+{
+	struct hdd_adapter *inj = NULL;
+	struct hdd_context *hdd_ctx = NULL;
+
+	/* Process context only (sysfs/con_mode/change paths). Safe to sync work. */
+	cancel_work_sync(&g_cupid_inject_work);
+	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_want = false;
+	g_cupid_inject_tx_vdev = 0xFF;
+	g_cupid_inject_mon_adapter = NULL;
+	inj = g_cupid_inject_adapter;
+	g_cupid_inject_adapter = NULL;
+	mutex_unlock(&g_cupid_inject_lock);
+
+	if (!inj) {
+		hdd_err_rl("cupid_inject: destroy(%s): no inject adapter", reason ? reason : "?");
+		return;
+	}
+	if (inj->magic != WLAN_HDD_ADAPTER_MAGIC) {
+		hdd_err_rl("cupid_inject: destroy(%s): bad adapter magic", reason ? reason : "?");
+		return;
+	}
+
+	hdd_ctx = WLAN_HDD_GET_CTX(inj);
+	hdd_err_rl("cupid_inject: destroy(%s): stopping hidden STA vdev_id=%u",
+		   reason ? reason : "?", inj->vdev_id);
+	if (hdd_ctx) {
+		/* Best-effort normal teardown. Process context, rtnl_held=false. */
+		hdd_stop_adapter(hdd_ctx, inj);
+		hdd_deinit_adapter(hdd_ctx, inj, false);
+		hdd_close_adapter(hdd_ctx, inj, false);
+		hdd_err_rl("cupid_inject: destroy(%s): done", reason ? reason : "?");
+	} else {
+		hdd_err_rl("cupid_inject: destroy(%s): no hdd_ctx, skip close", reason ? reason : "?");
+	}
+}
+
 static int cupid_mon_inject_enable_set(const char *val, const struct kernel_param *kp)
 {
 	bool enabled;
@@ -89,8 +127,11 @@ static int cupid_mon_inject_enable_set(const char *val, const struct kernel_para
 			hdd_err_rl("cupid_inject: param enabled, will create when monitor opens");
 		}
 	} else {
-		cupid_mon_clear_inject_adapter();
-		hdd_err_rl("cupid_inject: param disabled, routing cleared");
+		/* Process-context sysfs write: safe to fully destroy hidden STA vdev.
+		 * This prevents stale inject vdev from crashing con_mode 4->0 restore.
+		 */
+		cupid_mon_destroy_inject_adapter_process_ctx("param-disable");
+		hdd_err_rl("cupid_inject: param disabled, inject adapter destroyed");
 	}
 	return 0;
 }
@@ -530,6 +571,7 @@ static uint8_t cupid_mon_get_inject_vdev_id(void);
 static void cupid_mon_clear_inject_adapter(void);
 static void cupid_mon_forget_inject_adapter(void);
 static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
+static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);
 
 """
     if src.count(decl_anchor) == 1:
@@ -750,6 +792,70 @@ fixed = """\t\tcupid_mon_record_adapter(adapter);
 if broken in src and "cupid_mon_record_adapter(adapter);" not in src.split("static int __hdd_mon_open")[1][:1200]:
     src = src.replace(broken, fixed, 1)
     print("OK: upgraded broken mon_open direct-mutex to cupid_mon_record_adapter()")
+# Upgrade: add destroy function for existing patched trees (missing destroy).
+if "cupid_mon_destroy_inject_adapter_process_ctx" not in src and "cupid_mon_clear_inject_adapter" in src:
+    destroy_def = r"""
+static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
+{
+	struct hdd_adapter *inj = NULL;
+	struct hdd_context *hdd_ctx = NULL;
+
+	/* Process context only (sysfs/con_mode/change paths). Safe to sync work. */
+	cancel_work_sync(&g_cupid_inject_work);
+	mutex_lock(&g_cupid_inject_lock);
+	g_cupid_inject_want = false;
+	g_cupid_inject_tx_vdev = 0xFF;
+	g_cupid_inject_mon_adapter = NULL;
+	inj = g_cupid_inject_adapter;
+	g_cupid_inject_adapter = NULL;
+	mutex_unlock(&g_cupid_inject_lock);
+
+	if (!inj) {
+		hdd_err_rl("cupid_inject: destroy(%s): no inject adapter", reason ? reason : "?");
+		return;
+	}
+	if (inj->magic != WLAN_HDD_ADAPTER_MAGIC) {
+		hdd_err_rl("cupid_inject: destroy(%s): bad adapter magic", reason ? reason : "?");
+		return;
+	}
+
+	hdd_ctx = WLAN_HDD_GET_CTX(inj);
+	hdd_err_rl("cupid_inject: destroy(%s): stopping hidden STA vdev_id=%u",
+		   reason ? reason : "?", inj->vdev_id);
+	if (hdd_ctx) {
+		/* Best-effort normal teardown. Process context, rtnl_held=false. */
+		hdd_stop_adapter(hdd_ctx, inj);
+		hdd_deinit_adapter(hdd_ctx, inj, false);
+		hdd_close_adapter(hdd_ctx, inj, false);
+		hdd_err_rl("cupid_inject: destroy(%s): done", reason ? reason : "?");
+	} else {
+		hdd_err_rl("cupid_inject: destroy(%s): no hdd_ctx, skip close", reason ? reason : "?");
+	}
+}
+"""
+    anchor = "static int cupid_mon_inject_enable_set(const char *val, const struct kernel_param *kp)"
+    if anchor in src:
+        src = src.replace(anchor, destroy_def + anchor, 1)
+        print("OK: inserted cupid_mon_destroy_inject_adapter_process_ctx() definition")
+    else:
+        print("WARN: could not insert destroy definition")
+
+# Upgrade: old setter only cleared routing; make it destroy the inject adapter.
+old_set = """	} else {
+		cupid_mon_clear_inject_adapter();
+		hdd_err_rl("cupid_inject: param disabled, routing cleared");
+	}"""
+new_set = """	} else {
+		/* Process-context sysfs write: safe to fully destroy hidden STA vdev.
+		 * This prevents stale inject vdev from crashing con_mode 4->0 restore.
+		 */
+		cupid_mon_destroy_inject_adapter_process_ctx("param-disable");
+		hdd_err_rl("cupid_inject: param disabled, inject adapter destroyed");
+	}"""
+if old_set in src and "cupid_mon_destroy_inject_adapter_process_ctx(\"param-disable\")" not in src:
+    src = src.replace(old_set, new_set, 1)
+    print("OK: upgraded inject_enable_set to destroy inject adapter")
+
 # also ensure record_adapter function exists when inject globals exist
 if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)" not in src and "g_cupid_inject_mon_adapter" in src:
     rec_def = r"""
@@ -769,6 +875,12 @@ static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
     else:
         print("WARN: could not insert cupid_mon_record_adapter() definition")
 # ensure forward decl exists
+if "static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
+    src = src.replace(
+        "static void cupid_mon_forget_inject_adapter(void);",
+        "static void cupid_mon_forget_inject_adapter(void);\nstatic void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);",
+        1)
+    print("OK: inserted cupid_mon_destroy_inject_adapter_process_ctx() forward decl")
 if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
     src = src.replace(
         "static void cupid_mon_forget_inject_adapter(void);",
@@ -810,6 +922,37 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
     else:
         print("WARN: could not upgrade hdd_stop inject clear hook")
 
+
+# ex18a: destroy hidden inject vdev before con_mode/driver mode switch.
+# This is process context (sysfs write path) and is the exact crash boundary
+# observed on restore (monitor down completed, then con_mode 4->0 rebooted).
+if "cupid_mon_destroy_inject_adapter_process_ctx(\"con_mode_change\");" not in src:
+    mode_anchor = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
+				    enum QDF_GLOBAL_MODE next_mode)
+{
+	enum QDF_GLOBAL_MODE curr_mode;
+	int errno;
+	struct bbm_params param = {0};
+
+	hdd_info("Driver mode changing to %d", next_mode);"""
+    mode_replace = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
+				    enum QDF_GLOBAL_MODE next_mode)
+{
+	enum QDF_GLOBAL_MODE curr_mode;
+	int errno;
+	struct bbm_params param = {0};
+
+	hdd_info("Driver mode changing to %d", next_mode);
+
+	/* Destroy hidden monitor inject STA vdev before mode teardown.
+	 * Leaving it alive across monitor->normal (4->0) caused watchdog reboot.
+	 */
+	cupid_mon_destroy_inject_adapter_process_ctx("con_mode_change");"""
+    if mode_anchor in src:
+        src = src.replace(mode_anchor, mode_replace, 1)
+        print("OK: added inject-vdev destroy in __hdd_driver_mode_change")
+    else:
+        print("WARN: could not add inject-vdev destroy hook in __hdd_driver_mode_change")
 
 # ex18a: best-effort SSR revival for hidden inject vdev.
 # hdd_start_all_adapters() restarts monitor adapters after SSR but not our
