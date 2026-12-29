@@ -73,7 +73,7 @@ static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(g_cupid_inject_keepalive_work, cupid_mon_inject_keepalive_work_fn);
 #define CUPID_INJECT_KEEPALIVE_MS 1000
 
-static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
+static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 {
 	struct hdd_adapter *inj = NULL;
 	struct hdd_context *hdd_ctx = NULL;
@@ -855,7 +855,7 @@ static uint8_t cupid_mon_get_inject_vdev_id(void);
 static void cupid_mon_clear_inject_adapter(void);
 static void cupid_mon_forget_inject_adapter(void);
 static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
-static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);
+static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);
 
 """
     if src.count(decl_anchor) == 1:
@@ -1124,7 +1124,7 @@ if broken in src and "cupid_mon_record_adapter(adapter);" not in src.split("stat
 # Upgrade: add destroy function for existing patched trees (missing destroy).
 if "cupid_mon_destroy_inject_adapter_process_ctx" not in src and "cupid_mon_clear_inject_adapter" in src:
     destroy_def = r"""
-static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
+static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 {
 	struct hdd_adapter *inj = NULL;
 	struct hdd_context *hdd_ctx = NULL;
@@ -1235,10 +1235,10 @@ static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
     else:
         print("WARN: could not insert cupid_mon_record_adapter() definition")
 # ensure forward decl exists
-if "static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
+if "static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
     src = src.replace(
         "static void cupid_mon_forget_inject_adapter(void);",
-        "static void cupid_mon_forget_inject_adapter(void);\nstatic void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);",
+        "static void cupid_mon_forget_inject_adapter(void);\nstatic void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);",
         1)
     print("OK: inserted cupid_mon_destroy_inject_adapter_process_ctx() forward decl")
 if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
