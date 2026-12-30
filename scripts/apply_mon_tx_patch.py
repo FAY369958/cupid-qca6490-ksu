@@ -56,22 +56,22 @@ if "hdd_mon_hard_start_xmit" not in src:
  *
  * R2: creation is async (workqueue) so mon_open never blocks. Default OFF.
  */
-static struct hdd_adapter *g_cupid_inject_adapter;
-static struct hdd_adapter *g_cupid_inject_mon_adapter;
+static struct hdd_adapter * __attribute__((unused)) g_cupid_inject_adapter;
+static struct hdd_adapter * __attribute__((unused)) g_cupid_inject_mon_adapter;
 uint8_t g_cupid_inject_tx_vdev = 0xFF; /* visible to WMA (same module) */
 static DEFINE_SPINLOCK(g_cupid_inject_lock);
-static uint8_t g_cupid_inject_mac_nonce;
-static bool g_cupid_inject_want;
-static bool g_cupid_inject_destroying;
-static unsigned long g_cupid_inject_last_tx_jiffies;
-static void cupid_mon_inject_work_fn(struct work_struct *work);
+static uint8_t __attribute__((unused)) g_cupid_inject_mac_nonce;
+static bool __attribute__((unused)) g_cupid_inject_want;
+static bool __attribute__((unused)) g_cupid_inject_destroying;
+static unsigned long __attribute__((unused)) g_cupid_inject_last_tx_jiffies;
+static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);
 static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
-static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);
+static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(g_cupid_inject_destroy_work, cupid_mon_inject_destroy_work_fn);
-#define CUPID_INJECT_IDLE_DESTROY_MS 3000
-static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work);
+#define CUPID_INJECT_IDLE_DESTROY_MS 3000 /* unused: no hidden inject vdev on cupid */
+static void __attribute__((unused)) cupid_mon_inject_keepalive_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(g_cupid_inject_keepalive_work, cupid_mon_inject_keepalive_work_fn);
-#define CUPID_INJECT_KEEPALIVE_MS 1000
+#define CUPID_INJECT_KEEPALIVE_MS 1000 /* unused: no hidden inject vdev on cupid */
 
 static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 {
@@ -157,7 +157,7 @@ MODULE_PARM_DESC(mon_inject_enable,
 		 "Created on-demand on mgmt TX; no destroy (idle/destroy crash on cupid/QCA6490). "
 		 "Idle keepalive probe req keeps vdev active; set 0 clears routing/keepalive only.");
 
-static uint8_t cupid_mon_get_inject_vdev_id(void)
+static uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void)
 {
 	uint8_t id;
 	spin_lock_bh(&g_cupid_inject_lock);
@@ -166,7 +166,7 @@ static uint8_t cupid_mon_get_inject_vdev_id(void)
 	return id;
 }
 
-static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
+static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 {
 	if (!mon_adapter)
 		return;
@@ -175,7 +175,7 @@ static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 	spin_unlock_bh(&g_cupid_inject_lock);
 }
 
-static void cupid_mon_clear_inject_adapter(void)
+static void __attribute__((unused)) cupid_mon_clear_inject_adapter(void)
 {
 	/* Disable TX routing and prevent async create from using stale monitor
 	 * adapter pointer during/after teardown.
@@ -200,7 +200,7 @@ static void cupid_mon_clear_inject_adapter(void)
 	cancel_delayed_work(&g_cupid_inject_keepalive_work);
 }
 
-static void cupid_mon_forget_inject_adapter(void)
+static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void)
 {
 	/* SSR/revive reset. Do NOT cancel_work_sync(): may be called from paths
 	 * that cannot safely wait for RTNL-taking inject work. Flags prevent
@@ -216,7 +216,7 @@ static void cupid_mon_forget_inject_adapter(void)
 	cancel_delayed_work(&g_cupid_inject_keepalive_work);
 }
 
-static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
+static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
 {
 	/*
 	 * Intentionally NO-OP on cupid/QCA6490.
@@ -238,22 +238,12 @@ static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
 
 static int __attribute__((unused)) cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 {
-	struct hdd_context *hdd_ctx = NULL;
-	struct hdd_adapter *inj = NULL;
-	struct hdd_adapter_create_param params = {0};
-	uint8_t mac[QDF_MAC_ADDR_SIZE];
-	uint8_t mon_mac[QDF_MAC_ADDR_SIZE];
-	uint8_t *base_mac;
-	uint8_t nonce;
-	bool have_mon_mac = false;
-	int ret;
-
 	/* Safety net: hidden HDD STA inject vdev is toxic on cupid/QCA6490.
 	 * Never create it. Mgmt TX borrows real STA/AP vdev in WMA nopeer path.
 	 */
+	(void)mon_adapter;
 	return -EOPNOTSUPP;
-	if (!cupid_mon_inject_enable)
-		return -EOPNOTSUPP;
+}
 	if (!mon_adapter)
 		return -EINVAL;
 
@@ -363,7 +353,7 @@ static int __attribute__((unused)) cupid_mon_ensure_inject_vdev(struct hdd_adapt
 	return 0;
 }
 
-static void cupid_mon_inject_work_fn(struct work_struct *work)
+static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work)
 {
 	/*
 	 * Intentionally NO-OP on cupid/QCA6490.
@@ -374,7 +364,7 @@ static void cupid_mon_inject_work_fn(struct work_struct *work)
 	hdd_debug_rl("cupid_inject: work_fn suppressed (no hidden inject vdev; borrow STA/AP)");
 }
 
-static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work)
+static void __attribute__((unused)) cupid_mon_inject_keepalive_work_fn(struct work_struct *work)
 {
 	/*
 	 * Intentionally NO-OP on cupid/QCA6490.
@@ -384,7 +374,7 @@ static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work)
 	return;
 }
 
-static void cupid_mon_inject_destroy_work_fn(struct work_struct *work)
+static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work)
 {
 	/*
 	 * Intentionally NO-OP on cupid/QCA6490.
@@ -596,10 +586,10 @@ for _inc in ['#include <linux/workqueue.h>', '#include <linux/jiffies.h>', '#inc
             print(f"OK: added {_inc} include to wlan_hdd_main.c")
 
 # Upgrade: old decl block may miss cupid_mon_schedule_inject forward decl.
-if "/* cupid ex18a forward decls" in src and "static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);" not in src.split("/* cupid ex18a forward decls",1)[1].split("static uint8_t cupid_mon_get_inject_vdev_id")[0]:
+if "/* cupid ex18a forward decls" in src and "static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);" not in src.split("/* cupid ex18a forward decls",1)[1].split("static uint8_t cupid_mon_get_inject_vdev_id")[0]:
     src = src.replace(
-        "static uint8_t cupid_mon_get_inject_vdev_id(void);",
-        "static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);\nstatic uint8_t cupid_mon_get_inject_vdev_id(void);",
+        "static uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void);",
+        "static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);\nstatic uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void);",
         1)
     print("OK: added missing cupid_mon_schedule_inject forward decl")
 
@@ -643,11 +633,11 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     bool rtnl_held,
 				     struct hdd_adapter_create_param *params);
 static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter);
-static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);
-static uint8_t cupid_mon_get_inject_vdev_id(void);
-static void cupid_mon_clear_inject_adapter(void);
-static void cupid_mon_forget_inject_adapter(void);
-static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
+static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);
+static uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void);
+static void __attribute__((unused)) cupid_mon_clear_inject_adapter(void);
+static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);
+static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
 static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);
 
 """
@@ -808,28 +798,28 @@ if "static DEFINE_MUTEX(g_cupid_inject_lock);" in src:
 # Upgrade: add idle-destroy globals/defs for existing patched source trees.
 if "g_cupid_inject_destroy_work" not in src and "g_cupid_inject_work" in src:
     src = src.replace(
-        "static void cupid_mon_inject_work_fn(struct work_struct *work);\nstatic DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);",
-        "static unsigned long g_cupid_inject_last_tx_jiffies;\n"
-        "static void cupid_mon_inject_work_fn(struct work_struct *work);\n"
+        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);\nstatic DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);",
+        "static unsigned long __attribute__((unused)) g_cupid_inject_last_tx_jiffies;\n"
+        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);\n"
         "static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);\n"
-        "static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);\n"
+        "static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);\n"
         "static DECLARE_DELAYED_WORK(g_cupid_inject_destroy_work, cupid_mon_inject_destroy_work_fn);\n"
-        "#define CUPID_INJECT_IDLE_DESTROY_MS 3000\n"
-        "static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work);\n"
+        "#define CUPID_INJECT_IDLE_DESTROY_MS 3000 /* unused: no hidden inject vdev on cupid */\n"
+        "static void __attribute__((unused)) cupid_mon_inject_keepalive_work_fn(struct work_struct *work);\n"
         "static DECLARE_DELAYED_WORK(g_cupid_inject_keepalive_work, cupid_mon_inject_keepalive_work_fn);\n"
-        "#define CUPID_INJECT_KEEPALIVE_MS 1000",
+        "#define CUPID_INJECT_KEEPALIVE_MS 1000 /* unused: no hidden inject vdev on cupid */",
         1)
     # also add in decl area
     src = src.replace(
-        "static void cupid_mon_inject_work_fn(struct work_struct *work);",
-        "static void cupid_mon_inject_work_fn(struct work_struct *work);\n"
-        "static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);",
-        1) if "static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);" not in src else src
+        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);",
+        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);\n"
+        "static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);",
+        1) if "static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);" not in src else src
     print("OK: added idle destroy globals/decls")
 if "g_cupid_inject_destroying" not in src and "g_cupid_inject_want" in src:
     src = src.replace(
-        "static bool g_cupid_inject_want;",
-        "static bool g_cupid_inject_want;\nstatic bool g_cupid_inject_destroying;",
+        "static bool __attribute__((unused)) g_cupid_inject_want;",
+        "static bool __attribute__((unused)) g_cupid_inject_want;\nstatic bool __attribute__((unused)) g_cupid_inject_destroying;",
         1)
     print("OK: added g_cupid_inject_destroying")
 
@@ -987,9 +977,9 @@ if old_set in src and "cupid_mon_destroy_inject_adapter_process_ctx(\"param-disa
 # (legacy branch removed: cupid must not auto-create hidden inject vdev)
 
 # also ensure record_adapter function exists when inject globals exist
-if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)" not in src and "g_cupid_inject_mon_adapter" in src:
+if "static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)" not in src and "g_cupid_inject_mon_adapter" in src:
     rec_def = r"""
-static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
+static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 {
 	if (!mon_adapter)
 		return;
@@ -998,7 +988,7 @@ static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 	spin_unlock_bh(&g_cupid_inject_lock);
 }
 """
-    anchor = "static void cupid_mon_clear_inject_adapter(void)"
+    anchor = "static void __attribute__((unused)) cupid_mon_clear_inject_adapter(void)"
     if anchor in src:
         src = src.replace(anchor, rec_def + anchor, 1)
         print("OK: inserted cupid_mon_record_adapter() definition")
@@ -1007,14 +997,14 @@ static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 # ensure forward decl exists
 if "static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
     src = src.replace(
-        "static void cupid_mon_forget_inject_adapter(void);",
-        "static void cupid_mon_forget_inject_adapter(void);\nstatic void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);",
+        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);",
+        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);\nstatic void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);",
         1)
     print("OK: inserted cupid_mon_destroy_inject_adapter_process_ctx() forward decl")
-if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
+if "static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
     src = src.replace(
-        "static void cupid_mon_forget_inject_adapter(void);",
-        "static void cupid_mon_forget_inject_adapter(void);\nstatic void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);",
+        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);",
+        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);\nstatic void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);",
         1)
     print("OK: inserted cupid_mon_record_adapter() forward decl")
 
