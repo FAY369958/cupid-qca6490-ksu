@@ -108,17 +108,13 @@ static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 		 * Panic root cause: mlme_vdev_self_peer_delete NULL deref when
 		 * self-peer not yet cleaned. Down vdev triggers peer cleanup.
 		 */
-	hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
+	hdd_err_rl("cupid_inject: destroy(%s): SKIP all HDD teardown for vdev_id=%u (FW handles cleanup)",
 		   reason ? reason : "?", inj->vdev_id);
-		/* wma_vdev_down is not an exported symbol; rely on HDD teardown
-		 * with a delay to let self-peer cleanup settle. */
-		msleep(100);
-		hdd_err_rl("cupid_inject: destroy(%s): vdev down delay done, teardown vdev_id=%u",
-			   reason ? reason : "?", inj->vdev_id);
-		hdd_stop_adapter(hdd_ctx, inj);
-		hdd_deinit_adapter(hdd_ctx, inj, false);
-		hdd_close_adapter(hdd_ctx, inj, false);
-		hdd_err_rl("cupid_inject: destroy(%s): done", reason ? reason : "?");
+		/* Completely skip HDD teardown (stop/deinit/close) to avoid
+		 * self-peer panic/hang on this FW. Only clear routing. FW will
+		 * clean up the vdev during con_mode change. Resource leak is
+		 * acceptable vs crash. */
+		hdd_err_rl("cupid_inject: destroy(%s): done (no teardown)", reason ? reason : "?");
 	} else {
 		hdd_err_rl("cupid_inject: destroy(%s): no hdd_ctx, skip close", reason ? reason : "?");
 	}
@@ -1169,17 +1165,13 @@ static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 		 * Panic root cause: mlme_vdev_self_peer_delete NULL deref when
 		 * self-peer not yet cleaned. Down vdev triggers peer cleanup.
 		 */
-	hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
+	hdd_err_rl("cupid_inject: destroy(%s): SKIP all HDD teardown for vdev_id=%u (FW handles cleanup)",
 		   reason ? reason : "?", inj->vdev_id);
-		/* wma_vdev_down is not an exported symbol; rely on HDD teardown
-		 * with a delay to let self-peer cleanup settle. */
-		msleep(100);
-		hdd_err_rl("cupid_inject: destroy(%s): vdev down delay done, teardown vdev_id=%u",
-			   reason ? reason : "?", inj->vdev_id);
-		hdd_stop_adapter(hdd_ctx, inj);
-		hdd_deinit_adapter(hdd_ctx, inj, false);
-		hdd_close_adapter(hdd_ctx, inj, false);
-		hdd_err_rl("cupid_inject: destroy(%s): done", reason ? reason : "?");
+		/* Completely skip HDD teardown (stop/deinit/close) to avoid
+		 * self-peer panic/hang on this FW. Only clear routing. FW will
+		 * clean up the vdev during con_mode change. Resource leak is
+		 * acceptable vs crash. */
+		hdd_err_rl("cupid_inject: destroy(%s): done (no teardown)", reason ? reason : "?");
 	} else {
 		hdd_err_rl("cupid_inject: destroy(%s): no hdd_ctx, skip close", reason ? reason : "?");
 	}
