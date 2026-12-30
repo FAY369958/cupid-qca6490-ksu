@@ -108,17 +108,12 @@ static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 		 * Panic root cause: mlme_vdev_self_peer_delete NULL deref when
 		 * self-peer not yet cleaned. Down vdev triggers peer cleanup.
 		 */
-		hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
-			   reason ? reason : "?", inj->vdev_id);
-		{
-			struct wma_handle *wma = cds_get_context(QDF_MODULE_ID_WMA);
-			if (wma) {
-				extern int wma_vdev_down(struct wma_handle *wma, uint8_t vdev_id);
-				wma_vdev_down(wma, inj->vdev_id);
-			}
-		}
+	hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
+		   reason ? reason : "?", inj->vdev_id);
+		/* wma_vdev_down is not an exported symbol; rely on HDD teardown
+		 * with a delay to let self-peer cleanup settle. */
 		msleep(100);
-		hdd_err_rl("cupid_inject: destroy(%s): vdev down done, teardown vdev_id=%u",
+		hdd_err_rl("cupid_inject: destroy(%s): vdev down delay done, teardown vdev_id=%u",
 			   reason ? reason : "?", inj->vdev_id);
 		hdd_stop_adapter(hdd_ctx, inj);
 		hdd_deinit_adapter(hdd_ctx, inj, false);
@@ -1174,17 +1169,12 @@ static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 		 * Panic root cause: mlme_vdev_self_peer_delete NULL deref when
 		 * self-peer not yet cleaned. Down vdev triggers peer cleanup.
 		 */
-		hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
-			   reason ? reason : "?", inj->vdev_id);
-		{
-			struct wma_handle *wma = cds_get_context(QDF_MODULE_ID_WMA);
-			if (wma) {
-				extern int wma_vdev_down(struct wma_handle *wma, uint8_t vdev_id);
-				wma_vdev_down(wma, inj->vdev_id);
-			}
-		}
+	hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
+		   reason ? reason : "?", inj->vdev_id);
+		/* wma_vdev_down is not an exported symbol; rely on HDD teardown
+		 * with a delay to let self-peer cleanup settle. */
 		msleep(100);
-		hdd_err_rl("cupid_inject: destroy(%s): vdev down done, teardown vdev_id=%u",
+		hdd_err_rl("cupid_inject: destroy(%s): vdev down delay done, teardown vdev_id=%u",
 			   reason ? reason : "?", inj->vdev_id);
 		hdd_stop_adapter(hdd_ctx, inj);
 		hdd_deinit_adapter(hdd_ctx, inj, false);
