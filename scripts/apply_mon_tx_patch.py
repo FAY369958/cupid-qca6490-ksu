@@ -1286,16 +1286,23 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
 # ex18a: destroy hidden inject vdev before con_mode/driver mode switch.
 # This is process context (sysfs write path) and is the exact crash boundary
 # observed on restore (monitor down completed, then con_mode 4->0 rebooted).
-if "cupid_mon_destroy_inject_adapter_process_ctx(\"con_mode_change\");" not in src:
-    mode_anchor = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
+_conmode_destroy = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
 				    enum QDF_GLOBAL_MODE next_mode)
 {
 	enum QDF_GLOBAL_MODE curr_mode;
 	int errno;
 	struct bbm_params param = {0};
 
-	hdd_info("Driver mode changing to %d", next_mode);"""
-    mode_replace = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
+	hdd_info("Driver mode changing to %d", next_mode);
+
+	/* Destroy hidden monitor inject STA vdev before mode teardown.
+	 * C/E repro: inject vdev alive (even with routing cleared / keepalive
+	 * stopped) + con_mode 4->0 => immediate reboot on cupid/QCA6490.
+	 * B/D/F: down-only / param-disable-only / no-inject-vdev do not reboot.
+	 * Process context (sysfs) so sync destroy is safe here.
+	 */
+	cupid_mon_destroy_inject_adapter_process_ctx("con_mode_change");"""
+_conmode_clear = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
 				    enum QDF_GLOBAL_MODE next_mode)
 {
 	enum QDF_GLOBAL_MODE curr_mode;
@@ -1312,11 +1319,25 @@ if "cupid_mon_destroy_inject_adapter_process_ctx(\"con_mode_change\");" not in s
 	cupid_mon_clear_inject_adapter();
 	cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
 	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);"""
+if "cupid_mon_destroy_inject_adapter_process_ctx(\"con_mode_change\");" not in src:
+    mode_anchor = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
+				    enum QDF_GLOBAL_MODE next_mode)
+{
+	enum QDF_GLOBAL_MODE curr_mode;
+	int errno;
+	struct bbm_params param = {0};
+
+	hdd_info("Driver mode changing to %d", next_mode);"""
     if mode_anchor in src:
-        src = src.replace(mode_anchor, mode_replace, 1)
+        src = src.replace(mode_anchor, _conmode_destroy, 1)
         print("OK: added inject-vdev destroy in __hdd_driver_mode_change")
+    elif _conmode_clear in src:
+        src = src.replace(_conmode_clear, _conmode_destroy, 1)
+        print("OK: upgraded con_mode hook from clear-routing to destroy (C/E fix)")
     else:
         print("WARN: could not add inject-vdev destroy hook in __hdd_driver_mode_change")
+elif _conmode_clear not in src:
+    print("OK: con_mode inject-vdev destroy hook already present")
 
 # ex18a: best-effort SSR revival for hidden inject vdev.
 # hdd_start_all_adapters() restarts monitor adapters after SSR but not our
