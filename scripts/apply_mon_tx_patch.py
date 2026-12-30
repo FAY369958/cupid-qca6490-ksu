@@ -56,24 +56,24 @@ if "hdd_mon_hard_start_xmit" not in src:
  *
  * R2: creation is async (workqueue) so mon_open never blocks. Default OFF.
  */
-static struct hdd_adapter * __attribute__((unused)) g_cupid_inject_adapter;
-static struct hdd_adapter * __attribute__((unused)) g_cupid_inject_mon_adapter;
+static struct hdd_adapter *g_cupid_inject_adapter;
+static struct hdd_adapter *g_cupid_inject_mon_adapter;
 uint8_t g_cupid_inject_tx_vdev = 0xFF; /* visible to WMA (same module) */
 static DEFINE_SPINLOCK(g_cupid_inject_lock);
-static uint8_t __attribute__((unused)) g_cupid_inject_mac_nonce;
-static bool __attribute__((unused)) g_cupid_inject_want;
-static bool __attribute__((unused)) g_cupid_inject_destroying;
-static unsigned long __attribute__((unused)) g_cupid_inject_last_tx_jiffies;
-static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);
+static uint8_t g_cupid_inject_mac_nonce;
+static bool g_cupid_inject_want;
+static bool g_cupid_inject_destroying;
+static unsigned long g_cupid_inject_last_tx_jiffies;
+static void cupid_mon_inject_work_fn(struct work_struct *work);
 static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
-static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);
+static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(g_cupid_inject_destroy_work, cupid_mon_inject_destroy_work_fn);
-#define CUPID_INJECT_IDLE_DESTROY_MS 3000 /* unused: no hidden inject vdev on cupid */
-static void __attribute__((unused)) cupid_mon_inject_keepalive_work_fn(struct work_struct *work);
+#define CUPID_INJECT_IDLE_DESTROY_MS 3000
+static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(g_cupid_inject_keepalive_work, cupid_mon_inject_keepalive_work_fn);
-#define CUPID_INJECT_KEEPALIVE_MS 1000 /* unused: no hidden inject vdev on cupid */
+#define CUPID_INJECT_KEEPALIVE_MS 1000
 
-static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
+static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 {
 	struct hdd_adapter *inj = NULL;
 	struct hdd_context *hdd_ctx = NULL;
@@ -104,7 +104,22 @@ static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx
 	hdd_err_rl("cupid_inject: destroy(%s): stopping hidden STA vdev_id=%u",
 		   reason ? reason : "?", inj->vdev_id);
 	if (hdd_ctx) {
-		/* Best-effort normal teardown. Process context, rtnl_held=false. */
+		/* Safety: down vdev first to clean up self-peer before HDD teardown.
+		 * Panic root cause: mlme_vdev_self_peer_delete NULL deref when
+		 * self-peer not yet cleaned. Down vdev triggers peer cleanup.
+		 */
+		hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
+			   reason ? reason : "?", inj->vdev_id);
+		{
+			struct wma_handle *wma = cds_get_context(QDF_MODULE_ID_WMA);
+			if (wma) {
+				extern int wma_vdev_down(struct wma_handle *wma, uint8_t vdev_id);
+				wma_vdev_down(wma, inj->vdev_id);
+			}
+		}
+		msleep(100);
+		hdd_err_rl("cupid_inject: destroy(%s): vdev down done, teardown vdev_id=%u",
+			   reason ? reason : "?", inj->vdev_id);
 		hdd_stop_adapter(hdd_ctx, inj);
 		hdd_deinit_adapter(hdd_ctx, inj, false);
 		hdd_close_adapter(hdd_ctx, inj, false);
@@ -127,11 +142,21 @@ static int cupid_mon_inject_enable_set(const char *val, const struct kernel_para
 		return ret;
 	cupid_mon_inject_enable = enabled;
 	if (enabled) {
-		/* Do NOT create hidden HDD inject STA vdev automatically.
-		 * It is toxic on cupid/QCA6490 (C/E reboot, vdev teardown panic).
-		 * Mgmt TX borrows a real coexisting STA/AP vdev in WMA nopeer path.
+		struct hdd_adapter *mon;
+
+		spin_lock_bh(&g_cupid_inject_lock);
+		mon = g_cupid_inject_mon_adapter;
+		g_cupid_inject_want = true;
+		spin_unlock_bh(&g_cupid_inject_lock);
+		/* Do NOT create inject STA vdev eagerly here. On cupid/QCA6490 a
+		 * long-lived hidden STA vdev can trigger delayed reboot. It will be
+		 * created on-demand on first mgmt TX and auto-destroyed after idle.
 		 */
-		hdd_err_rl("cupid_inject: param set but inject-vdev auto-create disabled (WMA borrows STA/AP vdev)");
+		if (mon)
+			hdd_err_rl("cupid_inject: param enabled (on-demand create on TX) mon_vdev=%u",
+				   mon->vdev_id);
+		else
+			hdd_err_rl("cupid_inject: param enabled (on-demand create when monitor TX starts)");
 	} else {
 		/* Clear routing only. T3c: alive+active TX stable for 60s, then reboot
 		 * after idle. T3e/T3f: destroy/restore also rebooted.
@@ -157,7 +182,7 @@ MODULE_PARM_DESC(mon_inject_enable,
 		 "Created on-demand on mgmt TX; no destroy (idle/destroy crash on cupid/QCA6490). "
 		 "Idle keepalive probe req keeps vdev active; set 0 clears routing/keepalive only.");
 
-static uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void)
+static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
 	uint8_t id;
 	spin_lock_bh(&g_cupid_inject_lock);
@@ -166,7 +191,7 @@ static uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void)
 	return id;
 }
 
-static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
+static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 {
 	if (!mon_adapter)
 		return;
@@ -175,7 +200,7 @@ static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter 
 	spin_unlock_bh(&g_cupid_inject_lock);
 }
 
-static void __attribute__((unused)) cupid_mon_clear_inject_adapter(void)
+static void cupid_mon_clear_inject_adapter(void)
 {
 	/* Disable TX routing and prevent async create from using stale monitor
 	 * adapter pointer during/after teardown.
@@ -200,7 +225,7 @@ static void __attribute__((unused)) cupid_mon_clear_inject_adapter(void)
 	cancel_delayed_work(&g_cupid_inject_keepalive_work);
 }
 
-static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void)
+static void cupid_mon_forget_inject_adapter(void)
 {
 	/* SSR/revive reset. Do NOT cancel_work_sync(): may be called from paths
 	 * that cannot safely wait for RTNL-taking inject work. Flags prevent
@@ -216,65 +241,324 @@ static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void)
 	cancel_delayed_work(&g_cupid_inject_keepalive_work);
 }
 
-static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
+static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
 {
-	/*
-	 * Intentionally NO-OP on cupid/QCA6490.
-	 * Hidden HDD STA inject vdev is toxic on this FW:
-	 *  - alive across con_mode 4->0 => immediate reboot (C/E repro)
-	 *  - HDD stop/deinit/close destroy => wma_mlme_vdev_notify_down_complete
-	 *    NULL deref panic (09:13 idle / 09:57 con_mode_change)
-	 * Mgmt TX borrows an existing real STA/AP vdev in WMA nopeer path.
-	 * Keep symbol so older patch branches/refs still compile.
+	if (!cupid_mon_inject_enable || !mon_adapter)
+		return;
+	spin_lock_bh(&g_cupid_inject_lock);
+	g_cupid_inject_mon_adapter = mon_adapter;
+	g_cupid_inject_want = true;
+	spin_unlock_bh(&g_cupid_inject_lock);
+	schedule_work(&g_cupid_inject_work);
+	hdd_err_rl("cupid_inject: scheduled async create mon_vdev=%u",
+		   mon_adapter->vdev_id);
+}
+
+static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
+{
+	struct hdd_context *hdd_ctx = NULL;
+	struct hdd_adapter *inj = NULL;
+	struct hdd_adapter_create_param params = {0};
+	uint8_t mac[QDF_MAC_ADDR_SIZE];
+	uint8_t mon_mac[QDF_MAC_ADDR_SIZE];
+	uint8_t *base_mac;
+	uint8_t nonce;
+	bool have_mon_mac = false;
+	int ret;
+
+	if (!cupid_mon_inject_enable)
+		return -EOPNOTSUPP;
+	if (!mon_adapter)
+		return -EINVAL;
+
+	/* Snapshot under lock to avoid racing monitor teardown/mode switch.
+	 * Do not dereference mon_adapter before confirming it is still current.
 	 */
-	if (mon_adapter) {
-		spin_lock_bh(&g_cupid_inject_lock);
-		g_cupid_inject_mon_adapter = mon_adapter;
-		/* do NOT set g_cupid_inject_want, do NOT schedule work */
+	spin_lock_bh(&g_cupid_inject_lock);
+	if (g_cupid_inject_destroying) {
 		spin_unlock_bh(&g_cupid_inject_lock);
+		return -EBUSY;
 	}
-	hdd_debug_rl("cupid_inject: schedule_inject suppressed (borrow STA/AP vdev path)");
+	if (!g_cupid_inject_want || !cupid_mon_inject_enable ||
+	    !g_cupid_inject_mon_adapter || g_cupid_inject_mon_adapter != mon_adapter) {
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return -EAGAIN;
+	}
+	if (g_cupid_inject_adapter &&
+	    g_cupid_inject_adapter->magic == WLAN_HDD_ADAPTER_MAGIC &&
+	    g_cupid_inject_adapter->vdev_id != 0xFF &&
+	    test_bit(SME_SESSION_OPENED, &g_cupid_inject_adapter->event_flags)) {
+		g_cupid_inject_tx_vdev = g_cupid_inject_adapter->vdev_id;
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return 0;
+	}
+	/* stale/incomplete cached adapter: clear routing, keep creation below */
+	g_cupid_inject_adapter = NULL;
+	g_cupid_inject_tx_vdev = 0xFF;
+	hdd_ctx = WLAN_HDD_GET_CTX(mon_adapter);
+	qdf_mem_zero(mon_mac, sizeof(mon_mac));
+	if (mon_adapter->mac_addr.bytes[0] || mon_adapter->mac_addr.bytes[5]) {
+		qdf_mem_copy(mon_mac, mon_adapter->mac_addr.bytes, QDF_MAC_ADDR_SIZE);
+		have_mon_mac = true;
+	}
+	nonce = g_cupid_inject_mac_nonce;
+	spin_unlock_bh(&g_cupid_inject_lock);
+
+	if (!hdd_ctx) {
+		hdd_err_rl("cupid_inject: no hdd_ctx");
+		return -EINVAL;
+	}
+
+	base_mac = wlan_hdd_get_intf_addr(hdd_ctx, QDF_STA_MODE);
+	if (have_mon_mac) {
+		mac[0] = (mon_mac[0] | 0x02) & 0xFE;
+		mac[1] = mon_mac[1];
+		mac[2] = mon_mac[2];
+		mac[3] = mon_mac[3];
+		mac[4] = mon_mac[4];
+		mac[5] = mon_mac[5] ^ 0x5A;
+	} else if (base_mac) {
+		qdf_mem_copy(mac, base_mac, QDF_MAC_ADDR_SIZE);
+		/* locally-administered unique MAC (avoid collision with real STA). */
+		mac[0] = (mac[0] | 0x02) & 0xFE;
+		mac[5] ^= 0x5A;
+	} else {
+		hdd_err_rl("cupid_inject: no STA/mac available");
+		return -EIO;
+	}
+	mac[4] ^= nonce;
+
+	/* Process-context workqueue, not ndo_open/RTNL callback. Use normal
+	 * rtnl_held=false path so register_netdev() handles RTNL itself.
+	 */
+	inj = hdd_open_adapter(hdd_ctx, QDF_STA_MODE, "cupidinj%d", mac,
+			       NET_NAME_UNKNOWN, false, &params);
+	if (!inj) {
+		hdd_err_rl("cupid_inject: hdd_open_adapter failed");
+		return -EIO;
+	}
+
+	ret = hdd_start_adapter(inj);
+	if (ret) {
+		hdd_err_rl("cupid_inject: hdd_start_adapter failed ret=%d vdev=%u",
+			   ret, inj->vdev_id);
+		/* Opened but start failed: keep pointer for debug; do not route TX. */
+		spin_lock_bh(&g_cupid_inject_lock);
+		if (g_cupid_inject_mon_adapter == mon_adapter) {
+			g_cupid_inject_adapter = inj;
+			g_cupid_inject_tx_vdev = 0xFF;
+		}
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return ret;
+	}
+
+	spin_lock_bh(&g_cupid_inject_lock);
+	if (!g_cupid_inject_want || !cupid_mon_inject_enable ||
+	    g_cupid_inject_mon_adapter != mon_adapter) {
+		/* Monitor went down / mode changed while we were creating.
+		 * Keep adapter but do not route TX; next up can reuse or SSR can revive.
+		 */
+		if (g_cupid_inject_mon_adapter == mon_adapter || !g_cupid_inject_adapter)
+			g_cupid_inject_adapter = inj;
+		if (g_cupid_inject_mon_adapter != mon_adapter)
+			g_cupid_inject_tx_vdev = 0xFF;
+		else
+			g_cupid_inject_tx_vdev = 0xFF;
+		spin_unlock_bh(&g_cupid_inject_lock);
+		hdd_err_rl("cupid_inject: created but no longer wanted vdev_id=%u",
+			   inj->vdev_id);
+		return -ECANCELED;
+	}
+	g_cupid_inject_adapter = inj;
+	g_cupid_inject_tx_vdev = inj->vdev_id;
+	spin_unlock_bh(&g_cupid_inject_lock);
+	hdd_err_rl("cupid_inject: hidden STA vdev ready vdev_id=%u mac=" QDF_MAC_ADDR_FMT,
+		   inj->vdev_id, QDF_MAC_ADDR_REF(mac));
+	return 0;
 }
 
-static int __attribute__((unused)) cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
+static void cupid_mon_inject_work_fn(struct work_struct *work)
 {
-	/* Safety net: hidden HDD STA inject vdev is toxic on cupid/QCA6490.
-	 * Never create it. Mgmt TX borrows real STA/AP vdev in WMA nopeer path.
+	struct hdd_adapter *mon;
+	int ret;
+
+	if (!cupid_mon_inject_enable)
+		return;
+	spin_lock_bh(&g_cupid_inject_lock);
+	mon = g_cupid_inject_mon_adapter;
+	if (!g_cupid_inject_want || !mon) {
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return;
+	}
+	/* Keep lock discipline simple: snapshot pointer, but all publication is
+	 * guarded by want/enable/adapter checks inside ensure(). */
+	spin_unlock_bh(&g_cupid_inject_lock);
+
+	ret = cupid_mon_ensure_inject_vdev(mon);
+	/* Re-check before logging/publishing meaning: ensure() already refused
+	 * to publish when !want/!enable. */
+	hdd_err_rl("cupid_inject: async ensure ret=%d inj_vdev=%u want=%d",
+		   ret, cupid_mon_get_inject_vdev_id(),
+		   READ_ONCE(g_cupid_inject_want) ? 1 : 0);
+	/* No idle auto-destroy: destroy path is unstable on cupid/QCA6490.
+	 * Vdev stays alive until explicit param-disable / con_mode change.
 	 */
-	(void)mon_adapter;
-	return -EOPNOTSUPP;
+	if (ret == 0 && cupid_mon_get_inject_vdev_id() != 0xFF)
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+				      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
 }
 
-static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work)
+static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work)
 {
-	/*
-	 * Intentionally NO-OP on cupid/QCA6490.
-	 * Hidden HDD STA inject vdev creation is toxic on this FW
-	 * (C/E con_mode reboot + vdev teardown NULL deref panic).
-	 * Mgmt TX borrows an existing real STA/AP vdev in WMA nopeer path.
-	 */
-	hdd_debug_rl("cupid_inject: work_fn suppressed (no hidden inject vdev; borrow STA/AP)");
+	struct hdd_adapter *inj = NULL;
+	struct hdd_adapter *mon = NULL;
+	void *wma_ctx;
+	void *pkt = NULL;
+	uint8_t *buf = NULL;
+	uint8_t frame[26];
+	uint8_t tx_vdev_id;
+	uint8_t mon_vdev_id;
+	unsigned long last_tx;
+	unsigned long now = jiffies;
+	QDF_STATUS status;
+
+	if (!cupid_mon_inject_enable)
+		return;
+
+	spin_lock_bh(&g_cupid_inject_lock);
+	inj = g_cupid_inject_adapter;
+	mon = g_cupid_inject_mon_adapter;
+	tx_vdev_id = g_cupid_inject_tx_vdev;
+	last_tx = g_cupid_inject_last_tx_jiffies;
+	if (!g_cupid_inject_want || g_cupid_inject_destroying ||
+	    !inj || !mon || tx_vdev_id == 0xFF ||
+	    inj->magic != WLAN_HDD_ADAPTER_MAGIC) {
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return;
+	}
+	mon_vdev_id = mon->vdev_id;
+	if (time_before(now, last_tx + msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS))) {
+		unsigned long delay = last_tx + msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS) - now;
+		spin_unlock_bh(&g_cupid_inject_lock);
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work, delay);
+		return;
+	}
+	/* claim next slot to avoid TX bursts */
+	g_cupid_inject_last_tx_jiffies = now;
+	spin_unlock_bh(&g_cupid_inject_lock);
+
+	wma_ctx = cds_get_context(QDF_MODULE_ID_WMA);
+	if (!wma_ctx) {
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+				      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
+		return;
+	}
+
+	qdf_mem_zero(frame, sizeof(frame));
+	/* Probe request, broadcast DA/BSSID, wildcard SSID IE (harmless). */
+	frame[0] = 0x40; /* Frame Control: Probe Req */
+	frame[1] = 0x00;
+	/* Duration 0 */
+	/* DA broadcast */
+	frame[4] = 0xff; frame[5] = 0xff; frame[6] = 0xff;
+	frame[7] = 0xff; frame[8] = 0xff; frame[9] = 0xff;
+	/* SA: locally-administered fixed keepalive addr */
+	frame[10] = 0x02; frame[11] = 0x00; frame[12] = 0xc0;
+	frame[13] = 0xde; frame[14] = 0x01; frame[15] = 0x00;
+	/* BSSID broadcast */
+	frame[16] = 0xff; frame[17] = 0xff; frame[18] = 0xff;
+	frame[19] = 0xff; frame[20] = 0xff; frame[21] = 0xff;
+	/* seq ctrl = 0 */
+	/* SSID IE: tag=0 len=0 */
+	frame[24] = 0x00;
+	frame[25] = 0x00;
+
+	status = cds_packet_alloc(sizeof(frame), (void **)&buf, &pkt);
+	if (!QDF_IS_STATUS_SUCCESS(status) || !buf || !pkt) {
+		mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+				      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
+		return;
+	}
+	qdf_mem_copy(buf, frame, sizeof(frame));
+	status = wma_tx_packet(wma_ctx, pkt, sizeof(frame),
+			       TXRX_FRM_802_11_MGMT, ANI_TXDIR_TODS,
+			       0, NULL, buf, NULL, NULL,
+			       0, mon_vdev_id, false, 0,
+			       0, 0);
+	if (!QDF_IS_STATUS_SUCCESS(status)) {
+		static unsigned long __last_ka_err;
+		if (time_after(jiffies, __last_ka_err + HZ)) {
+			hdd_err_rl("cupid_inject: keepalive tx status=%d tx_vdev=%u mon_vdev=%u",
+				   status, tx_vdev_id, mon_vdev_id);
+			__last_ka_err = jiffies;
+		}
+	}
+
+	mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+			      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
 }
 
-static void __attribute__((unused)) cupid_mon_inject_keepalive_work_fn(struct work_struct *work)
+static void cupid_mon_inject_destroy_work_fn(struct work_struct *work)
 {
-	/*
-	 * Intentionally NO-OP on cupid/QCA6490.
-	 * Keepalive was for the hidden HDD STA inject vdev, which is toxic on
-	 * this FW (C/E reboot / teardown panic). No hidden vdev is created.
-	 */
-	return;
-}
+	struct hdd_adapter *inj = NULL;
+	struct hdd_context *hdd_ctx = NULL;
+	bool orphan = false;
 
-static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work)
-{
-	/*
-	 * Intentionally NO-OP on cupid/QCA6490.
-	 * Destroying hidden HDD STA inject vdev panics this FW:
-	 * wma_mlme_vdev_notify_down_complete NULL deref (09:13/09:57 repro).
-	 * No hidden vdev is created; there is nothing safe to destroy here.
+	spin_lock_bh(&g_cupid_inject_lock);
+	inj = g_cupid_inject_adapter;
+	if (!inj) {
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return;
+	}
+	/* Orphan: routing cleared (mon down/mode change) but adapter still alive.
+	 * Destroy it to avoid delayed reboot from stale hidden STA vdev.
 	 */
-	return;
+	if (g_cupid_inject_tx_vdev == 0xFF && !g_cupid_inject_want) {
+		orphan = true;
+	} else if (g_cupid_inject_tx_vdev == 0xFF) {
+		/* No active routing, but want may still be set; wait for TX or
+		 * explicit disable/con_mode destroy.
+		 */
+		spin_unlock_bh(&g_cupid_inject_lock);
+		return;
+	} else if (time_before(jiffies, g_cupid_inject_last_tx_jiffies +
+			 msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS))) {
+		unsigned long delay = g_cupid_inject_last_tx_jiffies +
+			msecs_to_jiffies(CUPID_INJECT_IDLE_DESTROY_MS) - jiffies;
+		spin_unlock_bh(&g_cupid_inject_lock);
+		schedule_delayed_work(&g_cupid_inject_destroy_work, delay);
+		return;
+	}
+	/* Keep monitor adapter/want for idle-destroy case so next TX can
+	 * recreate on demand. For orphan case, routing is already cleared.
+	 */
+	g_cupid_inject_adapter = NULL;
+	g_cupid_inject_tx_vdev = 0xFF;
+	g_cupid_inject_destroying = true;
+	if (!orphan) {
+		/* keep want/mon_adapter as-is */
+	} else {
+		/* orphan: ensure no stale routing */
+		g_cupid_inject_want = false;
+	}
+	spin_unlock_bh(&g_cupid_inject_lock);
+
+	if (inj->magic == WLAN_HDD_ADAPTER_MAGIC) {
+		hdd_ctx = WLAN_HDD_GET_CTX(inj);
+		hdd_err_rl("cupid_inject: %s: stopping hidden STA vdev_id=%u",
+			   orphan ? "orphan destroy" : "idle destroy",
+			   inj->vdev_id);
+		if (hdd_ctx) {
+			hdd_stop_adapter(hdd_ctx, inj);
+			hdd_deinit_adapter(hdd_ctx, inj, false);
+			hdd_close_adapter(hdd_ctx, inj, false);
+			hdd_err_rl("cupid_inject: %s: done",
+				   orphan ? "orphan destroy" : "idle destroy");
+		}
+	}
+	spin_lock_bh(&g_cupid_inject_lock);
+	g_cupid_inject_destroying = false;
+	spin_unlock_bh(&g_cupid_inject_lock);
 }
 static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 					      struct net_device *net_dev)
@@ -342,19 +626,51 @@ static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 	qdf_mem_copy(buf, frame_ptr, frm_len);
 	kfree_skb(skb);
 
-	/* TX routing: prefer a real STA/AP vdev (borrowed in WMA nopeer path)
-	 * for OTA on qca6490/cupid. Do NOT create hidden HDD STA inject vdev:
-	 * its presence across con_mode 4->0 reboots (C/E repro) and its HDD
-	 * teardown panics wma_mlme_vdev_notify_down_complete (09:57 repro).
-	 * Keep monitor vdev_id as WMA context; WMA picks actual tx vdev.
-	 * Legacy inject vdev is used only if already present (no new creation).
+	/* ex18a: prefer hidden non-monitor STA inject vdev.
+	 * On-demand: create inject vdev only when mgmt TX is attempted.
+	 * No destroy: T3b/T3c/T3e showed idle and destroy both trigger delayed
+	 * reboot on cupid/QCA6490, while active TX is stable.
+	 * Keep vdev alive and send periodic keepalive probe req while routed.
+	 * Keep monitor vdev as fallback while inject vdev is being created.
 	 */
 	tx_vdev_id = adapter->vdev_id;
 	if (adapter->device_mode == QDF_MONITOR_MODE) {
-		uint8_t inj = cupid_mon_get_inject_vdev_id();
-		if (inj != 0xFF)
+		uint8_t inj = 0xFF;
+
+		if (cupid_mon_inject_enable) {
+			bool need_work = false;
+
+			spin_lock_bh(&g_cupid_inject_lock);
+			g_cupid_inject_mon_adapter = adapter;
+			g_cupid_inject_want = true;
+			g_cupid_inject_last_tx_jiffies = jiffies;
+			inj = g_cupid_inject_tx_vdev;
+			/* Create if missing, or republish a cached adapter when routing was
+			 * cleared (mon down/con_mode) but the adapter was intentionally kept
+			 * alive because destroy path crashes on cupid/QCA6490 (T3b/T3c).
+			 */
+			if (inj == 0xFF && !g_cupid_inject_destroying)
+				need_work = true;
+			spin_unlock_bh(&g_cupid_inject_lock);
+
+			if (need_work)
+				schedule_work(&g_cupid_inject_work);
+		} else {
+			inj = cupid_mon_get_inject_vdev_id();
+		}
+
+		if (inj != 0xFF) {
 			tx_vdev_id = inj;
-		/* no HDD inject-vdev auto-create: toxic lifecycle on this FW */
+			mod_delayed_work(system_wq, &g_cupid_inject_keepalive_work,
+					      msecs_to_jiffies(CUPID_INJECT_KEEPALIVE_MS));
+		} else {
+			static unsigned long __last_noinj_log;
+			if (time_after(jiffies, __last_noinj_log + HZ)) {
+				hdd_err_rl("cupid_inject: no inject vdev, fallback mon_vdev=%u (creating on demand)",
+					   adapter->vdev_id);
+				__last_noinj_log = jiffies;
+			}
+		}
 	}
 
 	status = wma_tx_packet(wma_ctx, pkt, frm_len,
@@ -419,19 +735,49 @@ else:
 			hdd_err_rl("cupid_inject: no inject vdev, fallback mon_vdev=%u",
 				   adapter->vdev_id);
 	}"""
-    new_xmit = """	/* TX routing: prefer a real STA/AP vdev (borrowed in WMA nopeer path)
-	 * for OTA on qca6490/cupid. Do NOT create hidden HDD STA inject vdev:
-	 * its presence across con_mode 4->0 reboots (C/E repro) and its HDD
-	 * teardown panics wma_mlme_vdev_notify_down_complete (09:57 repro).
-	 * Keep monitor vdev_id as WMA context; WMA picks actual tx vdev.
-	 * Legacy inject vdev is used only if already present (no new creation).
+    new_xmit = """	/* ex18a: prefer hidden non-monitor STA inject vdev.
+	 * On-demand: create inject vdev only when mgmt TX is attempted.
+	 * No idle auto-destroy: T3b/T3c showed destroy path
+	 * (hdd_stop/deinit/close) triggers delayed reboot on cupid/QCA6490,
+	 * while keeping vdev alive was stable for 90s+ active TX.
+	 * Keep monitor vdev as fallback while inject vdev is being created.
 	 */
 	tx_vdev_id = adapter->vdev_id;
 	if (adapter->device_mode == QDF_MONITOR_MODE) {
-		uint8_t inj = cupid_mon_get_inject_vdev_id();
-		if (inj != 0xFF)
+		uint8_t inj = 0xFF;
+
+		if (cupid_mon_inject_enable) {
+			bool need_work = false;
+
+			spin_lock_bh(&g_cupid_inject_lock);
+			g_cupid_inject_mon_adapter = adapter;
+			g_cupid_inject_want = true;
+			g_cupid_inject_last_tx_jiffies = jiffies;
+			inj = g_cupid_inject_tx_vdev;
+			/* Create if missing, or republish a cached adapter when routing was
+			 * cleared (mon down/con_mode) but the adapter was intentionally kept
+			 * alive because destroy path crashes on cupid/QCA6490 (T3b/T3c).
+			 */
+			if (inj == 0xFF && !g_cupid_inject_destroying)
+				need_work = true;
+			spin_unlock_bh(&g_cupid_inject_lock);
+
+			if (need_work)
+				schedule_work(&g_cupid_inject_work);
+		} else {
+			inj = cupid_mon_get_inject_vdev_id();
+		}
+
+		if (inj != 0xFF) {
 			tx_vdev_id = inj;
-		/* no HDD inject-vdev auto-create: toxic lifecycle on this FW */
+		} else {
+			static unsigned long __last_noinj_log;
+			if (time_after(jiffies, __last_noinj_log + HZ)) {
+				hdd_err_rl("cupid_inject: no inject vdev, fallback mon_vdev=%u (creating on demand)",
+					   adapter->vdev_id);
+				__last_noinj_log = jiffies;
+			}
+		}
 	}"""
     if old_xmit in src and "on-demand: create inject vdev only when mgmt TX is attempted" not in src and "cupid_mon_inject_keepalive_work_fn" not in src:
         src = src.replace(old_xmit, new_xmit, 1)
@@ -444,30 +790,24 @@ else:
 # Upgrade: existing source may have decl without default-true initializer or duplicate decl.
 if "/* cupid ex18a forward decls" in src:
     _decl_block = src.split("/* cupid ex18a forward decls",1)[1].split("struct hdd_adapter *hdd_open_adapter")[0]
-    if "static bool cupid_mon_inject_enable = false; /* default OFF: hidden HDD STA inject vdev is toxic on cupid/QCA6490 (C/E reboot + teardown panic). TX borrows real STA/AP vdev. */" not in _decl_block:
+    if "static bool cupid_mon_inject_enable = true;" not in _decl_block:
         if "static bool cupid_mon_inject_enable;" in _decl_block:
             src = src.replace(
                 "static bool cupid_mon_inject_enable;",
-                "static bool cupid_mon_inject_enable = false; /* cupid: no hidden HDD inject vdev; borrow STA/AP */",
+                "static bool cupid_mon_inject_enable = true;",
                 1)
-            print("OK: set cupid_mon_inject_enable default to false (no hidden inject vdev)")
-        elif "static bool cupid_mon_inject_enable = false; /* default OFF: hidden HDD STA inject vdev is toxic on cupid/QCA6490 (C/E reboot + teardown panic). TX borrows real STA/AP vdev. */" in _decl_block:
-            src = src.replace(
-                "static bool cupid_mon_inject_enable = false; /* default OFF: hidden HDD STA inject vdev is toxic on cupid/QCA6490. */",
-                "static bool cupid_mon_inject_enable = false; /* cupid: no hidden HDD inject vdev; borrow STA/AP */",
-                1)
-            print("OK: downgraded cupid_mon_inject_enable default to false")
+            print("OK: upgraded cupid_mon_inject_enable default to true")
         else:
             src = src.replace(
                 "/* cupid ex18a forward decls (defs placed near mon ops) */\n",
                 "/* cupid ex18a forward decls (defs placed near mon ops) */\n"
-                "static bool cupid_mon_inject_enable = false; /* cupid: no hidden HDD inject vdev; borrow STA/AP */\n",
+                "static bool cupid_mon_inject_enable = true;\n",
                 1)
-            print("OK: added missing cupid_mon_inject_enable forward decl (false)")
+            print("OK: added missing cupid_mon_inject_enable forward decl")
     # dedupe accidental duplicate decl line
-    dup = "static bool cupid_mon_inject_enable = false; /* cupid: no hidden HDD inject vdev; borrow STA/AP */\nstatic bool cupid_mon_inject_enable = false; /* cupid: no hidden HDD inject vdev; borrow STA/AP */\n"
+    dup = "static bool cupid_mon_inject_enable = true;\nstatic bool cupid_mon_inject_enable = true;\n"
     if dup in src:
-        src = src.replace(dup, "static bool cupid_mon_inject_enable = false; /* cupid: no hidden HDD inject vdev; borrow STA/AP */\n", 1)
+        src = src.replace(dup, "static bool cupid_mon_inject_enable = true;\n", 1)
         print("OK: deduped cupid_mon_inject_enable decl")
 # Ensure workqueue/jiffies include present for async inject.
 for _inc in ['#include <linux/workqueue.h>', '#include <linux/jiffies.h>', '#include <linux/spinlock.h>']:
@@ -478,10 +818,10 @@ for _inc in ['#include <linux/workqueue.h>', '#include <linux/jiffies.h>', '#inc
             print(f"OK: added {_inc} include to wlan_hdd_main.c")
 
 # Upgrade: old decl block may miss cupid_mon_schedule_inject forward decl.
-if "/* cupid ex18a forward decls" in src and "static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);" not in src.split("/* cupid ex18a forward decls",1)[1].split("static uint8_t cupid_mon_get_inject_vdev_id")[0]:
+if "/* cupid ex18a forward decls" in src and "static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);" not in src.split("/* cupid ex18a forward decls",1)[1].split("static uint8_t cupid_mon_get_inject_vdev_id")[0]:
     src = src.replace(
-        "static uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void);",
-        "static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);\nstatic uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void);",
+        "static uint8_t cupid_mon_get_inject_vdev_id(void);",
+        "static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);\nstatic uint8_t cupid_mon_get_inject_vdev_id(void);",
         1)
     print("OK: added missing cupid_mon_schedule_inject forward decl")
 
@@ -516,7 +856,7 @@ if "/* cupid ex18a forward decls" not in src:
                     print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
-static bool cupid_mon_inject_enable = false; /* default OFF: hidden HDD STA inject vdev is toxic on cupid/QCA6490. */
+static bool cupid_mon_inject_enable = true;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
 				     const char *iface_name,
@@ -525,12 +865,12 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     bool rtnl_held,
 				     struct hdd_adapter_create_param *params);
 static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter);
-static void __attribute__((unused)) cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);
-static uint8_t __attribute__((unused)) cupid_mon_get_inject_vdev_id(void);
-static void __attribute__((unused)) cupid_mon_clear_inject_adapter(void);
-static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);
-static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
-static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);
+static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);
+static uint8_t cupid_mon_get_inject_vdev_id(void);
+static void cupid_mon_clear_inject_adapter(void);
+static void cupid_mon_forget_inject_adapter(void);
+static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
+static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);
 
 """
     if src.count(decl_anchor) == 1:
@@ -611,12 +951,13 @@ elif "mon_tx: raw_encap" not in src:
 \t\t\t\tadapter->vdev_id, adapter->device_mode);
 \t\t} else {"""
     carrier_replace = """		if (adapter->vdev_id != 0xFF) {
-			/* cupid/qca6490: do NOT create hidden HDD STA inject vdev here.
-			 * Hidden inject vdev is toxic (C/E reboot on con_mode 4->0,
-			 * teardown panic in wma_mlme_vdev_notify_down_complete).
-			 * Mgmt TX borrows a real coexisting STA/AP vdev in WMA nopeer path.
-			 */
-			cupid_mon_record_adapter(adapter);
+			/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection. */
+			{
+				int __inj_ret = cupid_mon_ensure_inject_vdev(adapter);
+				hdd_err_rl("cupid_inject: ensure_inject_vdev ret=%d mon_vdev=%u inj_vdev=%u",
+					   __inj_ret, adapter->vdev_id,
+					   cupid_mon_get_inject_vdev_id());
+			}
 			void *soc = cds_get_context(QDF_MODULE_ID_SOC);
 \t\t\tcdp_config_param_type vdev_param = {0};
 \t\t\tQDF_STATUS raw_status;
@@ -690,28 +1031,28 @@ if "static DEFINE_MUTEX(g_cupid_inject_lock);" in src:
 # Upgrade: add idle-destroy globals/defs for existing patched source trees.
 if "g_cupid_inject_destroy_work" not in src and "g_cupid_inject_work" in src:
     src = src.replace(
-        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);\nstatic DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);",
-        "static unsigned long __attribute__((unused)) g_cupid_inject_last_tx_jiffies;\n"
-        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);\n"
+        "static void cupid_mon_inject_work_fn(struct work_struct *work);\nstatic DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);",
+        "static unsigned long g_cupid_inject_last_tx_jiffies;\n"
+        "static void cupid_mon_inject_work_fn(struct work_struct *work);\n"
         "static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);\n"
-        "static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);\n"
+        "static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);\n"
         "static DECLARE_DELAYED_WORK(g_cupid_inject_destroy_work, cupid_mon_inject_destroy_work_fn);\n"
-        "#define CUPID_INJECT_IDLE_DESTROY_MS 3000 /* unused: no hidden inject vdev on cupid */\n"
-        "static void __attribute__((unused)) cupid_mon_inject_keepalive_work_fn(struct work_struct *work);\n"
+        "#define CUPID_INJECT_IDLE_DESTROY_MS 3000\n"
+        "static void cupid_mon_inject_keepalive_work_fn(struct work_struct *work);\n"
         "static DECLARE_DELAYED_WORK(g_cupid_inject_keepalive_work, cupid_mon_inject_keepalive_work_fn);\n"
-        "#define CUPID_INJECT_KEEPALIVE_MS 1000 /* unused: no hidden inject vdev on cupid */",
+        "#define CUPID_INJECT_KEEPALIVE_MS 1000",
         1)
     # also add in decl area
     src = src.replace(
-        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);",
-        "static void __attribute__((unused)) cupid_mon_inject_work_fn(struct work_struct *work);\n"
-        "static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);",
-        1) if "static void __attribute__((unused)) cupid_mon_inject_destroy_work_fn(struct work_struct *work);" not in src else src
+        "static void cupid_mon_inject_work_fn(struct work_struct *work);",
+        "static void cupid_mon_inject_work_fn(struct work_struct *work);\n"
+        "static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);",
+        1) if "static void cupid_mon_inject_destroy_work_fn(struct work_struct *work);" not in src else src
     print("OK: added idle destroy globals/decls")
 if "g_cupid_inject_destroying" not in src and "g_cupid_inject_want" in src:
     src = src.replace(
-        "static bool __attribute__((unused)) g_cupid_inject_want;",
-        "static bool __attribute__((unused)) g_cupid_inject_want;\nstatic bool __attribute__((unused)) g_cupid_inject_destroying;",
+        "static bool g_cupid_inject_want;",
+        "static bool g_cupid_inject_want;\nstatic bool g_cupid_inject_destroying;",
         1)
     print("OK: added g_cupid_inject_destroying")
 
@@ -728,19 +1069,30 @@ if old_destroy in src:
     src = src.replace(old_destroy, new_destroy)
     print("OK: upgraded destroy() to cancel delayed destroy work")
 
-# ex18a: ensure mon_open does NOT create hidden inject vdev.
-# (Hidden HDD STA inject vdev is toxic on cupid/QCA6490.)
-_new_mon_open_noinj = """		cupid_mon_record_adapter(adapter);
-		/* No hidden HDD inject STA vdev creation on monitor up.
-		 * It is toxic on cupid/QCA6490 (C/E reboot + teardown panic).
-		 * Mgmt TX borrows a real coexisting STA/AP vdev in WMA nopeer path.
-		 */
-		hdd_err_rl("cupid_inject: monitor up mon_vdev=%u (no inject-vdev create; WMA borrows STA/AP vdev for TX)",
-			   adapter->vdev_id);"""
-_old_mon_open_manual = """		cupid_mon_record_adapter(adapter);
+# ex18a: if source already has carrier_on but not inject hook, add it.
+if ("mon_tx: carrier_on" in src and
+    "cupid_inject: ensure_inject_vdev" not in src and
+    "cupid_inject: enabled, async create scheduled" not in src and
+    "cupid_mon_schedule_inject(adapter);" not in src):
+    inj_anchor = """		hdd_err("hdd_wlan_start_modules() successful !");
+		if (adapter->vdev_id != 0xFF) {"""
+    inj_replace = """		hdd_err("hdd_wlan_start_modules() successful !");
+		/* ex18a: inject vdev is created on-demand on mgmt TX (not at mon up). */
+		cupid_mon_record_adapter(adapter);
+		hdd_err_rl("cupid_inject: monitor up (inject on-demand, mon_inject_enable=%d) mon_vdev=%u",
+			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);
+		if (adapter->vdev_id != 0xFF) {"""
+    if inj_anchor in src:
+        src = src.replace(inj_anchor, inj_replace, 1)
+        print("OK: upgraded existing __hdd_mon_open with ex18a inject ensure hook")
+    elif "cupid_mon_schedule_inject(adapter);" in src and "auto-scheduled inject create" in src:
+        print("OK: ex18a async inject hook already present in __hdd_mon_open")
+    elif "cupid_mon_record_adapter(adapter);" in src and "write mon_inject_enable=1 to schedule" in src and "cupid_mon_schedule_inject(adapter);" not in src.split("static int __hdd_mon_open")[1].split("hdd_wlan_start_modules")[0]:
+        # Upgrade: old hook only recorded adapter (default off manual). Add auto-schedule.
+        old_manual = """		cupid_mon_record_adapter(adapter);
 		hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
 			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
-_old_mon_open_autosched = """		cupid_mon_record_adapter(adapter);
+        new_auto = """		cupid_mon_record_adapter(adapter);
 		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
 			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_enable=1) mon_vdev=%u",
@@ -749,34 +1101,27 @@ _old_mon_open_autosched = """		cupid_mon_record_adapter(adapter);
 			hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=0) mon_vdev=%u; write mon_inject_enable=1 to schedule",
 				   adapter->vdev_id);
 		}"""
-_old_mon_open_ondemand = """		cupid_mon_record_adapter(adapter);
-		hdd_err_rl("cupid_inject: monitor up (inject on-demand, mon_inject_enable=%d) mon_vdev=%u",
-			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
-if "mon_tx: carrier_on" in src:
-    if _old_mon_open_autosched in src:
-        src = src.replace(_old_mon_open_autosched, _new_mon_open_noinj, 1)
-        print("OK: replaced mon_open auto-schedule hook with no-inject-vdev hook")
-    elif _old_mon_open_manual in src:
-        src = src.replace(_old_mon_open_manual, _new_mon_open_noinj, 1)
-        print("OK: replaced mon_open manual hook with no-inject-vdev hook")
-    elif _old_mon_open_ondemand in src:
-        src = src.replace(_old_mon_open_ondemand, _new_mon_open_noinj, 1)
-        print("OK: replaced mon_open on-demand hook with no-inject-vdev hook")
-    elif "cupid_inject: monitor up mon_vdev=%u (no inject-vdev create; WMA borrows STA/AP vdev for TX)" in src:
-        print("OK: mon_open no-inject-vdev hook already present")
-    elif "cupid_mon_record_adapter(adapter);" not in src.split("static int __hdd_mon_open")[1].split("hdd_wlan_start_modules")[0] if "static int __hdd_mon_open" in src and "hdd_wlan_start_modules" in src.split("static int __hdd_mon_open")[1] else False:
-        inj_anchor = """		hdd_err("hdd_wlan_start_modules() successful !");
-		if (adapter->vdev_id != 0xFF) {"""
-        inj_replace = """		hdd_err("hdd_wlan_start_modules() successful !");
-""" + _new_mon_open_noinj + """
-		if (adapter->vdev_id != 0xFF) {"""
-        if inj_anchor in src:
-            src = src.replace(inj_anchor, inj_replace, 1)
-            print("OK: added mon_open no-inject-vdev hook")
+        old_autosched = """		cupid_mon_record_adapter(adapter);
+		if (cupid_mon_inject_enable) {
+			cupid_mon_schedule_inject(adapter);
+			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_enable=1) mon_vdev=%u",
+				   adapter->vdev_id);
+		} else {
+			hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=0) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+				   adapter->vdev_id);
+		}"""
+        if old_manual in src:
+            src = src.replace(old_manual, new_auto, 1)
+            print("OK: upgraded mon_open hook to on-demand inject vdev")
+        elif old_autosched in src:
+            src = src.replace(old_autosched, new_auto, 1)
+            print("OK: upgraded mon_open hook from auto-schedule to on-demand inject vdev")
         else:
-            print("WARN: could not add mon_open no-inject-vdev hook")
+            print("WARN: could not auto-upgrade mon_open hook to on-demand")
+    elif "cupid_mon_schedule_inject(adapter);" in src or "cupid_mon_record_adapter(adapter);" in src:
+        print("OK: ex18a async inject hook already present in __hdd_mon_open")
     else:
-        print("WARN: mon_open hook state unknown; inspect manually")
+        print("WARN: could not add ex18a inject hook to existing mon_open")
 
 # Upgrade: broken R2 manual-trigger inserted direct g_cupid_inject_lock use in
 # __hdd_mon_open before globals were declared. Replace with helper call.
@@ -794,7 +1139,7 @@ if broken in src and "cupid_mon_record_adapter(adapter);" not in src.split("stat
 # Upgrade: add destroy function for existing patched trees (missing destroy).
 if "cupid_mon_destroy_inject_adapter_process_ctx" not in src and "cupid_mon_clear_inject_adapter" in src:
     destroy_def = r"""
-static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
+static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason)
 {
 	struct hdd_adapter *inj = NULL;
 	struct hdd_context *hdd_ctx = NULL;
@@ -825,7 +1170,22 @@ static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx
 	hdd_err_rl("cupid_inject: destroy(%s): stopping hidden STA vdev_id=%u",
 		   reason ? reason : "?", inj->vdev_id);
 	if (hdd_ctx) {
-		/* Best-effort normal teardown. Process context, rtnl_held=false. */
+		/* Safety: down vdev first to clean up self-peer before HDD teardown.
+		 * Panic root cause: mlme_vdev_self_peer_delete NULL deref when
+		 * self-peer not yet cleaned. Down vdev triggers peer cleanup.
+		 */
+		hdd_err_rl("cupid_inject: destroy(%s): downing vdev_id=%u first",
+			   reason ? reason : "?", inj->vdev_id);
+		{
+			struct wma_handle *wma = cds_get_context(QDF_MODULE_ID_WMA);
+			if (wma) {
+				extern int wma_vdev_down(struct wma_handle *wma, uint8_t vdev_id);
+				wma_vdev_down(wma, inj->vdev_id);
+			}
+		}
+		msleep(100);
+		hdd_err_rl("cupid_inject: destroy(%s): vdev down done, teardown vdev_id=%u",
+			   reason ? reason : "?", inj->vdev_id);
 		hdd_stop_adapter(hdd_ctx, inj);
 		hdd_deinit_adapter(hdd_ctx, inj, false);
 		hdd_close_adapter(hdd_ctx, inj, false);
@@ -866,12 +1226,30 @@ if old_set in src and "cupid_mon_destroy_inject_adapter_process_ctx(\"param-disa
     print("OK: upgraded inject_enable_set to destroy inject adapter")
 
 # Upgrade setter: don't eagerly schedule inject-vdev create on param enable.
-# (legacy branch removed: cupid must not auto-create hidden inject vdev)
+old_sched = """		if (mon) {
+			hdd_err_rl("cupid_inject: param enabled, scheduling async create mon_vdev=%u",
+				   mon->vdev_id);
+			schedule_work(&g_cupid_inject_work);
+		} else {
+			hdd_err_rl("cupid_inject: param enabled, will create when monitor opens");
+		}"""
+new_sched = """		/* Do NOT create inject STA vdev eagerly here. On cupid/QCA6490 a
+		 * long-lived hidden STA vdev can trigger delayed reboot. It will be
+		 * created on-demand on first mgmt TX and auto-destroyed after idle.
+		 */
+		if (mon)
+			hdd_err_rl("cupid_inject: param enabled (on-demand create on TX) mon_vdev=%u",
+				   mon->vdev_id);
+		else
+			hdd_err_rl("cupid_inject: param enabled (on-demand create when monitor TX starts)");"""
+if old_sched in src and "on-demand create on TX" not in src.split("cupid_mon_inject_enable_set",1)[1][:1200]:
+    src = src.replace(old_sched, new_sched, 1)
+    print("OK: upgraded inject_enable_set to on-demand (no eager create)")
 
 # also ensure record_adapter function exists when inject globals exist
-if "static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)" not in src and "g_cupid_inject_mon_adapter" in src:
+if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)" not in src and "g_cupid_inject_mon_adapter" in src:
     rec_def = r"""
-static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
+static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter)
 {
 	if (!mon_adapter)
 		return;
@@ -880,23 +1258,23 @@ static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter 
 	spin_unlock_bh(&g_cupid_inject_lock);
 }
 """
-    anchor = "static void __attribute__((unused)) cupid_mon_clear_inject_adapter(void)"
+    anchor = "static void cupid_mon_clear_inject_adapter(void)"
     if anchor in src:
         src = src.replace(anchor, rec_def + anchor, 1)
         print("OK: inserted cupid_mon_record_adapter() definition")
     else:
         print("WARN: could not insert cupid_mon_record_adapter() definition")
 # ensure forward decl exists
-if "static void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
+if "static void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
     src = src.replace(
-        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);",
-        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);\nstatic void __attribute__((unused)) cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);",
+        "static void cupid_mon_forget_inject_adapter(void);",
+        "static void cupid_mon_forget_inject_adapter(void);\nstatic void cupid_mon_destroy_inject_adapter_process_ctx(const char *reason);",
         1)
     print("OK: inserted cupid_mon_destroy_inject_adapter_process_ctx() forward decl")
-if "static void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
+if "static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);" not in src and "cupid_mon_forget_inject_adapter(void);" in src:
     src = src.replace(
-        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);",
-        "static void __attribute__((unused)) cupid_mon_forget_inject_adapter(void);\nstatic void __attribute__((unused)) cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);",
+        "static void cupid_mon_forget_inject_adapter(void);",
+        "static void cupid_mon_forget_inject_adapter(void);\nstatic void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);",
         1)
     print("OK: inserted cupid_mon_record_adapter() forward decl")
 
@@ -935,35 +1313,10 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
         print("WARN: could not upgrade hdd_stop inject clear hook")
 
 
-# ex18a: con_mode/driver mode switch must NOT destroy hidden HDD inject STA vdev.
-# Evidence (cupid/QCA6490, v5.2.0.252H):
-#  - C/E repro: alive inject vdev + con_mode 4->0 => immediate reboot.
-#  - 09:13/09:57: HDD stop/deinit/close destroy => wma_mlme_vdev_notify_down_complete
-#    NULL deref panic during con_mode/idle teardown.
-# Both destroy and keep-alive-across-con_mode are unsafe. The fix is to never
-# create a hidden inject vdev and borrow a real STA/AP vdev for mgmt TX instead.
-_conmode_clear = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
-				    enum QDF_GLOBAL_MODE next_mode)
-{
-	enum QDF_GLOBAL_MODE curr_mode;
-	int errno;
-	struct bbm_params param = {0};
-
-	hdd_info("Driver mode changing to %d", next_mode);
-
-	/* Clear inject routing but NEVER destroy/create hidden HDD STA vdev.
-	 * Evidence (cupid/QCA6490, v5.2.0.252H):
-	 *  - alive inject vdev + con_mode 4->0 => immediate reboot (C/E repro).
-	 *  - HDD stop/deinit/close destroy => wma_mlme_vdev_notify_down_complete
-	 *    NULL deref panic during con_mode change (09:13 idle-destroy, 09:57
-	 *    con_mode destroy). Destroy is toxic on this FW.
-	 * TX instead borrows a real coexisting STA/AP vdev (WMA nopeer path),
-	 * so no hidden vdev is needed for OTA mgmt injection.
-	 */
-	cupid_mon_clear_inject_adapter();
-	cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
-	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);"""
-_conmode_destroy_legacy = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
+# ex18a: destroy hidden inject vdev before con_mode/driver mode switch.
+# This is process context (sysfs write path) and is the exact crash boundary
+# observed on restore (monitor down completed, then con_mode 4->0 rebooted).
+_conmode_destroy = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
 				    enum QDF_GLOBAL_MODE next_mode)
 {
 	enum QDF_GLOBAL_MODE curr_mode;
@@ -979,16 +1332,24 @@ _conmode_destroy_legacy = """static int __hdd_driver_mode_change(struct hdd_cont
 	 * Process context (sysfs) so sync destroy is safe here.
 	 */
 	cupid_mon_destroy_inject_adapter_process_ctx("con_mode_change");"""
-if _conmode_destroy_legacy in src:
-    src = src.replace(_conmode_destroy_legacy, _conmode_clear, 1)
-    print("OK: downgraded con_mode hook from destroy to clear-routing (destroy panics this FW)")
-elif 'cupid_mon_destroy_inject_adapter_process_ctx("con_mode_change");' in src:
-    src = src.replace('cupid_mon_destroy_inject_adapter_process_ctx("con_mode_change");',
-                      """cupid_mon_clear_inject_adapter();
+_conmode_clear = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
+				    enum QDF_GLOBAL_MODE next_mode)
+{
+	enum QDF_GLOBAL_MODE curr_mode;
+	int errno;
+	struct bbm_params param = {0};
+
+	hdd_info("Driver mode changing to %d", next_mode);
+
+	/* Clear inject vdev routing before mode teardown.
+	 * T3c: alive+active TX stable 60s, reboot after idle.
+	 * T3b: reboot near idle-destroy window.
+	 * Keep vdev alive-but-unrouted (no destroy) for diagnosis.
+	 */
+	cupid_mon_clear_inject_adapter();
 	cancel_delayed_work_sync(&g_cupid_inject_destroy_work);
-	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);""", 1)
-    print("OK: replaced con_mode destroy call with clear-routing (destroy panics this FW)")
-elif _conmode_clear not in src:
+	cancel_delayed_work_sync(&g_cupid_inject_keepalive_work);"""
+if "cupid_mon_destroy_inject_adapter_process_ctx(\"con_mode_change\");" not in src:
     mode_anchor = """static int __hdd_driver_mode_change(struct hdd_context *hdd_ctx,
 				    enum QDF_GLOBAL_MODE next_mode)
 {
@@ -998,12 +1359,15 @@ elif _conmode_clear not in src:
 
 	hdd_info("Driver mode changing to %d", next_mode);"""
     if mode_anchor in src:
-        src = src.replace(mode_anchor, _conmode_clear, 1)
-        print("OK: added inject-vdev clear-routing (no destroy) in __hdd_driver_mode_change")
+        src = src.replace(mode_anchor, _conmode_destroy, 1)
+        print("OK: added inject-vdev destroy in __hdd_driver_mode_change")
+    elif _conmode_clear in src:
+        src = src.replace(_conmode_clear, _conmode_destroy, 1)
+        print("OK: upgraded con_mode hook from clear-routing to destroy (C/E fix)")
     else:
-        print("WARN: could not add inject-vdev con_mode hook in __hdd_driver_mode_change")
-else:
-    print("OK: con_mode inject-vdev hook already safe (no destroy)")
+        print("WARN: could not add inject-vdev destroy hook in __hdd_driver_mode_change")
+elif _conmode_clear not in src:
+    print("OK: con_mode inject-vdev destroy hook already present")
 
 # ex18a: best-effort SSR revival for hidden inject vdev.
 # hdd_start_all_adapters() restarts monitor adapters after SSR but not our
@@ -1049,12 +1413,17 @@ if "cupid_inject: SSR revive" not in src:
 				}
 
 				hdd_map_monitor_interface_vdev(sta_adapter);
-				/* cupid/qca6490: do NOT revive hidden HDD inject vdev after SSR.
-				 * Hidden inject vdev is toxic on this FW. Forget stale cache only.
+				/* ex18a: best-effort inject-vdev revival after SSR.
+				 * FW state is gone after SSR; forget stale host cache and
+				 * schedule async recreate. Old adapter may leak (SSR path)
+				 * but avoids stale-vdev TX and avoids blocking.
 				 */
-				cupid_mon_forget_inject_adapter();
-				hdd_err_rl("cupid_inject: SSR revive: cleared stale inject state (no hidden vdev recreate) mon_vdev=%u",
-					   adapter->vdev_id);
+				if (cupid_mon_inject_enable) {
+					cupid_mon_forget_inject_adapter();
+					cupid_mon_schedule_inject(adapter);
+					hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
+						   adapter->vdev_id);
+				}
 				break;
 			}
 			hdd_start_station_adapter(adapter);
@@ -1063,12 +1432,17 @@ if "cupid_inject: SSR revive" not in src:
 			wlan_hdd_set_mon_chan(
 					adapter, adapter->mon_chan_freq,
 					adapter->mon_bandwidth);
-			/* cupid/qca6490: do NOT revive hidden HDD inject vdev after SSR.
-			 * Hidden inject vdev is toxic on this FW. Forget stale cache only.
+			/* ex18a: best-effort inject-vdev revival after SSR.
+			 * FW state is gone after SSR; forget stale host cache and
+			 * schedule async recreate. Old adapter may leak (SSR path)
+			 * but avoids stale-vdev TX and avoids blocking.
 			 */
-			cupid_mon_forget_inject_adapter();
-			hdd_err_rl("cupid_inject: SSR revive: cleared stale inject state (no hidden vdev recreate) mon_vdev=%u",
-				   adapter->vdev_id);
+			if (cupid_mon_inject_enable) {
+				cupid_mon_forget_inject_adapter();
+				cupid_mon_schedule_inject(adapter);
+				hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
+					   adapter->vdev_id);
+			}
 			break;"""
     if ssr_old in src:
         src = src.replace(ssr_old, ssr_new, 1)
@@ -1088,10 +1462,16 @@ if "cupid_inject: SSR revive" not in src:
 			wlan_hdd_set_mon_chan(
 					adapter, adapter->mon_chan_freq,
 					adapter->mon_bandwidth);
-			/* cupid/qca6490: do NOT revive hidden HDD inject vdev after SSR. */
-			cupid_mon_forget_inject_adapter();
-			hdd_err_rl("cupid_inject: SSR revive: cleared stale inject state (no hidden vdev recreate) mon_vdev=%u",
-				   adapter->vdev_id);
+			/* ex18a: best-effort inject-vdev revival after SSR.
+			 * FW state is gone after SSR; forget stale host cache and
+			 * schedule async recreate. Old adapter may leak (SSR path).
+			 */
+			if (cupid_mon_inject_enable) {
+				cupid_mon_forget_inject_adapter();
+				cupid_mon_schedule_inject(adapter);
+				hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
+					   adapter->vdev_id);
+			}
 			break;"""
         if ssr_old2 in src:
             src = src.replace(ssr_old2, ssr_new2, 1)
@@ -1783,12 +2163,10 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t * NEVER pass NULL peer to wlan_mgmt_txrx_mgmt_frame_tx(): it\n"
         "\t\t * returns E_INVAL (\"peer passed is NULL\") and drops the frame.\n"
         "\t\t *\n"
-        "\t\t * qca6490/cupid mgmt TX: borrow a real coexisting STA/AP vdev for OTA\n"
-        "\t\t * TX when present (monitor-vdev mgmt TX may be FW-dropped on some\n"
-        "\t\t * builds). NEVER create hidden HDD STA inject vdev: on cupid it\n"
-        "\t\t * reboots across con_mode 4->0 (C/E) and HDD teardown panics\n"
-        "\t\t * wma_mlme_vdev_notify_down_complete. Fallback to monitor vdev only\n"
-        "\t\t * when no STA/AP vdev exists (pure monitor). Keep monitor chanfreq.\n"
+        "\t\t * ex18a route: monitor mgmt TX may be dropped by FW on monitor vdev.\n"
+        "\t\t * HDD creates a hidden STA inject vdev (driver-native path) and\n"
+        "\t\t * exports g_cupid_inject_tx_vdev. Use it for peerless mgmt TX when\n"
+        "\t\t * present. Keep monitor chanfreq (inject STA may have no chan).\n"
         "\t\t */\n"
         "\t\tif (!mgmt_param.chanfreq && iface && iface->ch_freq)\n"
         "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
@@ -1814,50 +2192,19 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\tstruct wlan_objmgr_vdev *tx_vdev = iface->vdev;\n"
         "\t\t\textern uint8_t g_cupid_inject_tx_vdev;\n"
         "\n"
-        "\t\t\t/* Prefer a real coexisting STA/AP vdev for OTA mgmt TX.\n"
-        "\t\t\t * On qca6490/cupid, hidden HDD STA inject vdev is TOXIC:\n"
-        "\t\t\t *   - alive across con_mode 4->0 => immediate reboot (C/E repro)\n"
-        "\t\t\t *   - HDD stop/deinit/close destroy => NULL deref panic\n"
-        "\t\t\t * So we never create it; borrow an existing STA/AP vdev instead.\n"
+        "\t\t\t/* Prefer hidden STA inject vdev created by HDD (ex18a).\n"
         "\t\t\t * Dynamic channel: monitor iface->ch_freq (never hardcoded).\n"
         "\t\t\t * No sleep here: this path can run in softirq context.\n"
         "\t\t\t */\n"
         "\t\t\t{\n"
         "\t\t\t\tuint8_t __inj = READ_ONCE(g_cupid_inject_tx_vdev);\n"
-        "\t\t\t\tuint8_t __i;\n"
-        "\t\t\t\tuint8_t __sta = 0xFF;\n"
-        "\t\t\t\t/* Legacy: only use inject vdev if it already exists (no creation). */\n"
         "\t\t\t\tif (__inj != 0xFF &&\n"
         "\t\t\t\t    __inj < wma_handle->max_bssid &&\n"
-        "\t\t\t\t    wma_handle->interfaces[__inj].vdev)\n"
-        "\t\t\t\t\t__sta = __inj;\n"
-        "\t\t\t\t/* Prefer real coexisting STA/AP vdev (not monitor, not inject). */\n"
-        "\t\t\t\tif (__sta == 0xFF) {\n"
-        "\t\t\t\t\tfor (__i = 0; __i < (uint8_t)wma_handle->max_bssid; __i++) {\n"
-        "\t\t\t\t\t\tif (__i == vdev_id)\n"
-        "\t\t\t\t\t\t\tcontinue;\n"
-        "\t\t\t\t\t\tif (!wma_handle->interfaces[__i].vdev)\n"
-        "\t\t\t\t\t\t\tcontinue;\n"
-        "\t\t\t\t\t\tif (wma_handle->interfaces[__i].type != WMI_VDEV_TYPE_MONITOR) {\n"
-        "\t\t\t\t\t\t\t__sta = __i;\n"
-        "\t\t\t\t\t\t\tbreak;\n"
-        "\t\t\t\t\t\t}\n"
-        "\t\t\t\t\t}\n"
-        "\t\t\t\t}\n"
-        "\t\t\t\tif (__sta != 0xFF) {\n"
-        "\t\t\t\t\ttx_vdev_id = __sta;\n"
-        "\t\t\t\t\ttx_vdev = wma_handle->interfaces[__sta].vdev;\n"
-        "\t\t\t\t\twma_err_rl(\"mon_tx: borrow vdev=%u(type=%u) for mon_vdev=%u freq=%u\",\n"
-        "\t\t\t\t\t\t   tx_vdev_id,\n"
-        "\t\t\t\t\t\t   (unsigned)wma_handle->interfaces[__sta].type,\n"
-        "\t\t\t\t\t\t   vdev_id, mgmt_param.chanfreq);\n"
+        "\t\t\t\t    wma_handle->interfaces[__inj].vdev) {\n"
+        "\t\t\t\t\ttx_vdev_id = __inj;\n"
+        "\t\t\t\t\ttx_vdev = wma_handle->interfaces[__inj].vdev;\n"
         "\t\t\t\t} else {\n"
-        "\t\t\t\t\t/* No coexisting STA/AP vdev (pure monitor/con_mode=4).\n"
-        "\t\t\t\t\t * Fallback to monitor vdev: may be FW-dropped on some\n"
-        "\t\t\t\t\t * qca6490 builds but does NOT crash. Keep STA connected\n"
-        "\t\t\t\t\t * for reliable OTA TX when possible.\n"
-        "\t\t\t\t\t */\n"
-        "\t\t\t\t\twma_err_rl(\"mon_tx: no STA/AP vdev to borrow, fallback mon_vdev=%u freq=%u (keep STA connected for reliable OTA TX)\",\n"
+        "\t\t\t\t\twma_err_rl(\"mon_tx: inject vdev not ready, fallback mon_vdev=%u freq=%u (enable mon_inject_enable/default on and wait after monitor up)\",\n"
         "\t\t\t\t\t\t   vdev_id, mgmt_param.chanfreq);\n"
         "\t\t\t\t}\n"
         "\t\t\t}\n"
