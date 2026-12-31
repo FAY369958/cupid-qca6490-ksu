@@ -103,8 +103,9 @@ static const struct kernel_param_ops cupid_mon_inject_enable_ops = {
 module_param_cb(mon_inject_enable, &cupid_mon_inject_enable_ops,
 		&cupid_mon_inject_enable, 0644);
 MODULE_PARM_DESC(mon_inject_enable,
-		 "Create hidden STA inject vdev for monitor mgmt TX (1=on default, 0=off). "
-		 "Auto-schedules async create when monitor opens; disable only for debug.");
+		 "Create hidden HDD STA inject vdev (cupidinj0) for monitor mgmt TX. "
+		 "Default OFF (方案C): HDD orphan adapter can trigger con_mode 4->0 reboot. "
+		 "Use mon_helper_enable=1 (default, WMI-only) instead.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -523,7 +524,7 @@ if "/* cupid ex18a forward decls" not in src:
                     print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
-static bool cupid_mon_inject_enable = true;
+static bool cupid_mon_inject_enable = false;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
 				     const char *iface_name,
@@ -979,11 +980,12 @@ if "cupid_mon_helper_stop" not in wma_src:
 #define CUPID_MON_DESC_SEQ_MASK  0x0FFFU
 #define CUPID_MON_SLOT_COUNT     32U
 
-static bool mon_helper_enable = false;
+static bool mon_helper_enable = true;
 module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
-		 "Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). "
-		 "Default off: helper-vdev setup unstable on some cupid FW.");
+		 "Route peerless monitor TX via hidden WMI-only helper vdev (1=on, 0=direct). "
+		 "Default ON (cupid/方案C): no HDD adapter, no orphan cupidinj0, "
+		 "safe for con_mode 4->0. Uses WMI mgmt + INCORRECT_KEY for deauth.");
 
 static uint mon_helper_vdev_type = 2; /* 3=AP (OP9P default), 2=STA (Loukious) */
 module_param(mon_helper_vdev_type, uint, 0644);
@@ -1486,6 +1488,27 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		params.pdata = qdf_nbuf_data(nbuf);
 		params.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
 		params.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
+		params.tx_flags = 0;
+
+		/* 方案C: 6490 FW needs MGMT_TX_USE_INCORRECT_KEY for deauth/disassoc
+		 * on no-peer helper STA vdev, else TX_COMP status=1 (DISCARD).
+		 * Directed deauth/disassoc is also rejected on this no-peer vdev;
+		 * rewrite RA(addr1) to broadcast for Stryker/aireplay compat.
+		 */
+		{
+			uint8_t *__fc = (uint8_t *)qdf_nbuf_data(nbuf);
+			uint16_t __fl = params.frm_len;
+			if (__fc && __fl >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0)) {
+				params.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
+				if (__fl >= 10 && !(__fc[4] == 0xff && __fc[5] == 0xff &&
+				    __fc[6] == 0xff && __fc[7] == 0xff &&
+				    __fc[8] == 0xff && __fc[9] == 0xff)) {
+					wma_err_rl("mon_helper: rewrite directed deauth/disassoc to broadcast");
+					__fc[4] = 0xff; __fc[5] = 0xff; __fc[6] = 0xff;
+					__fc[7] = 0xff; __fc[8] = 0xff; __fc[9] = 0xff;
+				}
+			}
+		}
 
 		if (!params.qdf_ctx) {
 			status = QDF_STATUS_E_INVAL;
@@ -1505,9 +1528,9 @@ static void cupid_mon_helper_work(struct work_struct *work)
 			qdf_nbuf_free(nbuf);
 		} else {
 			atomic64_inc(&g_cupid_mon.wmi_submitted);
-			wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
+			wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u flags=0x%x sub=%lld",
 				   desc_id, params.vdev_id, chanfreq,
-				   params.frm_len,
+				   params.frm_len, (unsigned)params.tx_flags,
 				   atomic64_read(&g_cupid_mon.wmi_submitted));
 		}
 	}
