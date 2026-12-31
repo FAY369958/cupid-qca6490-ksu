@@ -24,13 +24,15 @@ jobs:
           path: ref-kernel
           fetch-depth: 1
 
-      - name: Restore cached kernel source (skip sync when pinned source unchanged)
+      - name: Restore versioned kernel source cache
         id: cache-src
         uses: actions/cache/restore@v4
         continue-on-error: true
         with:
           path: ref-kernel/src
-          key: cupid-sm8450-src-v2-7d9349bab4a9ab8b6a4e1eb226a60a46968c6cb7-061410a787bb-21035f5a-8488cc7b-0e02eb51
+          # v3 invalidates the pre-fix v2 source cache. The content hash binds
+          # the cache to the exact sync/apply scripts and Cupid ABI hook patch.
+          key: cupid-sm8450-src-v3-${{ hashFiles('ref-kernel/.github/scripts/03-sync-xiaomi-sm8450-kernel-source.sh', 'ref-kernel/.github/scripts/04-apply-droidspaces-5-10-kabi-patches-and-config.sh', 'ref-kernel/patches/0001-cupid-restore-subpage-dma-trace-hook.patch') }}
 
       - name: Install host dependencies & repo launcher
         run: |
@@ -56,17 +58,32 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ref-kernel/src
-          key: cupid-sm8450-src-v2-7d9349bab4a9ab8b6a4e1eb226a60a46968c6cb7-061410a787bb-21035f5a-8488cc7b-0e02eb51
+          key: cupid-sm8450-src-v3-${{ hashFiles('ref-kernel/.github/scripts/03-sync-xiaomi-sm8450-kernel-source.sh', 'ref-kernel/.github/scripts/04-apply-droidspaces-5-10-kabi-patches-and-config.sh', 'ref-kernel/patches/0001-cupid-restore-subpage-dma-trace-hook.patch') }}
 
-      - name: Restore build output cache (incremental rebuild)
-        id: cache-out
-        uses: actions/cache/restore@v4
-        continue-on-error: true
-        with:
-          path: ref-kernel/src/out/msm-kernel-cupid
-          key: cupid-sm8450-out-v2-${{ hashFiles('ksu-repo/scripts/apply_mon_tx_patch.py') }}
-          restore-keys: |
-            cupid-sm8450-out-v2-
+      - name: Validate restored or freshly patched kernel source
+        shell: bash
+        run: |
+          set -euo pipefail
+          COMMON="ref-kernel/src/kernel_platform/common"
+          MSM="ref-kernel/src/kernel_platform/msm-kernel"
+          BUILD_CONFIG="$COMMON/build.config.gki"
+          test -s "$COMMON/include/trace/hooks/mm.h"
+          test -s "$MSM/include/trace/hooks/mm.h"
+          grep -q 'DECLARE_HOOK(android_vh_subpage_dma_contig_alloc' "$COMMON/include/trace/hooks/mm.h"
+          grep -q 'DECLARE_HOOK(android_vh_subpage_dma_contig_alloc' "$MSM/include/trace/hooks/mm.h"
+          grep -q '__tracepoint_android_vh_subpage_dma_contig_alloc' "$MSM/android/abi_gki_aarch64_qcom"
+          cmp -s "$COMMON/android/abi_gki_aarch64.xml" "$MSM/android/abi_gki_aarch64.xml"
+          grep -q -- '--disable LOCALVERSION_AUTO' "$BUILD_CONFIG"
+          grep -q -- '--set-str LOCALVERSION ""' "$BUILD_CONFIG"
+          if [ -n "$(git -C "$MSM" status --porcelain)" ]; then
+            echo "FAIL: msm-kernel source cache is dirty; refusing to build a release with an unstable SCM suffix." >&2
+            git -C "$MSM" status --short >&2
+            exit 1
+          fi
+          git -C "$MSM" log -1 --format='%s' | grep -q 'cupid: restore Android subpage DMA vendor hook'
+          echo "KSU_KERNEL_SOURCE_CACHE_VALID=PASS"
+          echo "KSU_MSM_KERNEL_SCM_CLEAN=PASS"
+          echo "KSU_COMMON_LOCALVERSION_AUTO_DISABLED=PASS"
 
       - name: Apply Monitor Mgmt TX patch BEFORE building qca6490.ko
         run: |
@@ -79,14 +96,6 @@ jobs:
           export GITHUB_WORKSPACE="$PWD/ref-kernel"
           cd ref-kernel/src
           bash "$GITHUB_WORKSPACE/.github/scripts/05-build-xiaomi-12-cupid-kernel.sh"
-
-      - name: Save build output cache
-        if: success()
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ref-kernel/src/out/msm-kernel-cupid
-          key: cupid-sm8450-out-v2-${{ hashFiles('ksu-repo/scripts/apply_mon_tx_patch.py') }}-${{ github.run_id }}
 
       - name: Hard-gate verify SCS (x18), CFI, KASAN & package KSU ZIP
         run: |
