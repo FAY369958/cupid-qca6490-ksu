@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v3) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v39) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+
+v39 = build-38 基线（能抓包+注入：mon_inject_enable=true / mon_helper_enable=false）
+    + con_mode 4->0 恢复时销毁 hidden STA inject vdev 的 teardown 钩子
+      (cupid_mon_destroy_inject_adapter -> hdd_stop_present_mode)
 
 Pinned baseline (sources.json):
   - qcacld-3.0        @ ac312f8b
@@ -62,6 +66,7 @@ uint8_t g_cupid_inject_tx_vdev = 0xFF; /* visible to WMA (same module) */
 static DEFINE_MUTEX(g_cupid_inject_lock);
 static uint8_t g_cupid_inject_mac_nonce;
 static bool g_cupid_inject_want;
+static uint32_t g_cupid_inject_gen;
 static void cupid_mon_inject_work_fn(struct work_struct *work);
 static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
 
@@ -103,9 +108,8 @@ static const struct kernel_param_ops cupid_mon_inject_enable_ops = {
 module_param_cb(mon_inject_enable, &cupid_mon_inject_enable_ops,
 		&cupid_mon_inject_enable, 0644);
 MODULE_PARM_DESC(mon_inject_enable,
-		 "Create hidden HDD STA inject vdev (cupidinj0) for monitor mgmt TX. "
-		 "Default OFF (方案C): HDD orphan adapter can trigger con_mode 4->0 reboot. "
-		 "Use mon_helper_enable=1 (default, WMI-only) instead.");
+		 "Create hidden STA inject vdev for monitor mgmt TX (1=on default, 0=off). "
+		 "Auto-schedules async create when monitor opens; disable only for debug.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -142,6 +146,7 @@ static void cupid_mon_clear_inject_adapter(void)
 	g_cupid_inject_want = false;
 	g_cupid_inject_tx_vdev = 0xFF;
 	g_cupid_inject_mon_adapter = NULL;
+	g_cupid_inject_gen++;
 	mutex_unlock(&g_cupid_inject_lock);
 }
 
@@ -157,7 +162,35 @@ static void cupid_mon_forget_inject_adapter(void)
 	g_cupid_inject_mon_adapter = NULL;
 	g_cupid_inject_tx_vdev = 0xFF;
 	g_cupid_inject_mac_nonce++;
+	g_cupid_inject_gen++;
 	mutex_unlock(&g_cupid_inject_lock);
+}
+
+/* cupid: con_mode 4->0 恢复前，把 hidden STA inject vdev (cupidinj0)
+ * 用正常 HDD teardown 序列彻底销毁，避免 orphan vdev 触发 FW assert。
+ * 只在 mode switch 路径调用；普通 monitor ifdown 仍复用 adapter。
+ */
+static void cupid_mon_destroy_inject_adapter(struct hdd_context *hdd_ctx)
+{
+	struct hdd_adapter *inj;
+
+	mutex_lock(&g_cupid_inject_lock);
+	inj = g_cupid_inject_adapter;
+	g_cupid_inject_adapter = NULL;
+	g_cupid_inject_tx_vdev = 0xFF;
+	g_cupid_inject_want = false;
+	g_cupid_inject_mon_adapter = NULL;
+	g_cupid_inject_gen++; /* invalidate in-flight async create */
+	mutex_unlock(&g_cupid_inject_lock);
+
+	if (!inj || inj->magic != WLAN_HDD_ADAPTER_MAGIC)
+		return;
+
+	hdd_err_rl("cupid_inject: destroying hidden STA inject vdev=%u",
+		   inj->vdev_id);
+	hdd_stop_adapter(hdd_ctx, inj);
+	hdd_deinit_adapter(hdd_ctx, inj, false);
+	hdd_close_adapter(hdd_ctx, inj, false);
 }
 
 static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
@@ -217,6 +250,8 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 		have_mon_mac = true;
 	}
 	nonce = g_cupid_inject_mac_nonce;
+	{
+	uint32_t __gen = g_cupid_inject_gen;
 	mutex_unlock(&g_cupid_inject_lock);
 
 	if (!hdd_ctx) {
@@ -259,7 +294,8 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 			   ret, inj->vdev_id);
 		/* Opened but start failed: keep pointer for debug; do not route TX. */
 		mutex_lock(&g_cupid_inject_lock);
-		if (g_cupid_inject_mon_adapter == mon_adapter) {
+		if (g_cupid_inject_mon_adapter == mon_adapter &&
+		    g_cupid_inject_gen == __gen && g_cupid_inject_want) {
 			g_cupid_inject_adapter = inj;
 			g_cupid_inject_tx_vdev = 0xFF;
 		}
@@ -269,19 +305,17 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 
 	mutex_lock(&g_cupid_inject_lock);
 	if (!g_cupid_inject_want || !cupid_mon_inject_enable ||
-	    g_cupid_inject_mon_adapter != mon_adapter) {
+	    g_cupid_inject_mon_adapter != mon_adapter ||
+	    g_cupid_inject_gen != __gen) {
 		/* Monitor went down / mode changed while we were creating.
-		 * Keep adapter but do not route TX; next up can reuse or SSR can revive.
-		 */
-		if (g_cupid_inject_mon_adapter == mon_adapter || !g_cupid_inject_adapter)
-			g_cupid_inject_adapter = inj;
-		if (g_cupid_inject_mon_adapter != mon_adapter)
-			g_cupid_inject_tx_vdev = 0xFF;
-		else
-			g_cupid_inject_tx_vdev = 0xFF;
+		 * Destroy the new adapter to avoid orphan cupidinj0 on con_mode
+		 * restore (the original v39 leak point). */
 		mutex_unlock(&g_cupid_inject_lock);
-		hdd_err_rl("cupid_inject: created but no longer wanted vdev_id=%u",
+		hdd_err_rl("cupid_inject: created but stale (gen/want changed), destroying vdev=%u",
 			   inj->vdev_id);
+		hdd_stop_adapter(hdd_ctx, inj);
+		hdd_deinit_adapter(hdd_ctx, inj, false);
+		hdd_close_adapter(hdd_ctx, inj, false);
 		return -ECANCELED;
 	}
 	g_cupid_inject_adapter = inj;
@@ -290,6 +324,7 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	hdd_err_rl("cupid_inject: hidden STA vdev ready vdev_id=%u mac=" QDF_MAC_ADDR_FMT,
 		   inj->vdev_id, QDF_MAC_ADDR_REF(mac));
 	return 0;
+	}
 }
 
 static void cupid_mon_inject_work_fn(struct work_struct *work)
@@ -449,34 +484,27 @@ else:
 
 
 # Upgrade: old decl block may miss cupid_mon_inject_enable forward decl.
-# Upgrade: existing source may have decl without default initializer or duplicate decl.
-# 方案C: default must remain false (HDD orphan adapter causes con_mode reboot on cupid).
+# Upgrade: existing source may have decl without default-true initializer or duplicate decl.
 if "/* cupid ex18a forward decls" in src:
     _decl_block = src.split("/* cupid ex18a forward decls",1)[1].split("struct hdd_adapter *hdd_open_adapter")[0]
-    if "static bool cupid_mon_inject_enable = false;" not in _decl_block:
-        if "static bool cupid_mon_inject_enable = true;" in _decl_block:
-            src = src.replace(
-                "static bool cupid_mon_inject_enable = true;",
-                "static bool cupid_mon_inject_enable = false;",
-                1)
-            print("OK: upgraded cupid_mon_inject_enable default to false (方案C)")
-        elif "static bool cupid_mon_inject_enable;" in _decl_block:
+    if "static bool cupid_mon_inject_enable = true;" not in _decl_block:
+        if "static bool cupid_mon_inject_enable;" in _decl_block:
             src = src.replace(
                 "static bool cupid_mon_inject_enable;",
-                "static bool cupid_mon_inject_enable = false;",
+                "static bool cupid_mon_inject_enable = true;",
                 1)
-            print("OK: set cupid_mon_inject_enable default to false (方案C)")
+            print("OK: upgraded cupid_mon_inject_enable default to true")
         else:
             src = src.replace(
                 "/* cupid ex18a forward decls (defs placed near mon ops) */\n",
                 "/* cupid ex18a forward decls (defs placed near mon ops) */\n"
-                "static bool cupid_mon_inject_enable = false;\n",
+                "static bool cupid_mon_inject_enable = true;\n",
                 1)
-            print("OK: added missing cupid_mon_inject_enable default false (方案C)")
+            print("OK: added missing cupid_mon_inject_enable forward decl")
     # dedupe accidental duplicate decl line
-    dup = "static bool cupid_mon_inject_enable = false;\nstatic bool cupid_mon_inject_enable = false;\n"
+    dup = "static bool cupid_mon_inject_enable = true;\nstatic bool cupid_mon_inject_enable = true;\n"
     if dup in src:
-        src = src.replace(dup, "static bool cupid_mon_inject_enable = false;\n", 1)
+        src = src.replace(dup, "static bool cupid_mon_inject_enable = true;\n", 1)
         print("OK: deduped cupid_mon_inject_enable decl")
 # Ensure workqueue include present for async inject.
 if "#include <linux/workqueue.h>" not in src:
@@ -524,7 +552,7 @@ if "/* cupid ex18a forward decls" not in src:
                     print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
-static bool cupid_mon_inject_enable = false;
+static bool cupid_mon_inject_enable = true;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
 				     const char *iface_name,
@@ -535,10 +563,18 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter);
 static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);
 static uint8_t cupid_mon_get_inject_vdev_id(void);
-extern void cupid_mon_helper_stop(void);
 static void cupid_mon_clear_inject_adapter(void);
 static void cupid_mon_forget_inject_adapter(void);
 static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
+static void cupid_mon_destroy_inject_adapter(struct hdd_context *hdd_ctx);
+QDF_STATUS hdd_stop_adapter(struct hdd_context *hdd_ctx,
+			    struct hdd_adapter *adapter);
+void hdd_deinit_adapter(struct hdd_context *hdd_ctx,
+			struct hdd_adapter *adapter,
+			bool rtnl_held);
+void hdd_close_adapter(struct hdd_context *hdd_ctx,
+		       struct hdd_adapter *adapter,
+		       bool rtnl_held);
 
 """
     if src.count(decl_anchor) == 1:
@@ -610,17 +646,12 @@ elif "cupid_inject: ensure_inject_vdev" not in src:
 		 */
 		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
-			hdd_err_rl("cupid_inject: ex18a HDD inject enabled, async create scheduled mon_vdev=%u",
+			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: ex18a HDD inject disabled (mon_inject_enable=0) mon_vdev=%u; helper route is 方案C default",
+			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
 				   adapter->vdev_id);
 		}
-		/* 方案C: helper WMI-only route is default (no HDD orphan vdev).
-		 * Actual helper vdev creation happens lazily on first TX when chanfreq is known.
-		 */
-		hdd_err_rl("cupid_inject: 方案C helper route default active (WMI-only, no orphan HDD vdev) mon_vdev=%u",
-			   adapter->vdev_id);
 		if (adapter->vdev_id != 0xFF) {"""
     if inj_anchor in src:
         src = src.replace(inj_anchor, inj_replace, 1)
@@ -715,17 +746,17 @@ if ("mon_tx: carrier_on" in src and
 		 */
 		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
-			hdd_err_rl("cupid_inject: ex18a HDD inject enabled, async create scheduled mon_vdev=%u",
+			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: ex18a HDD inject disabled (mon_inject_enable=0) mon_vdev=%u; helper route is 方案C default",
+			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
 				   adapter->vdev_id);
 		}
 		if (adapter->vdev_id != 0xFF) {"""
     if inj_anchor in src:
         src = src.replace(inj_anchor, inj_replace, 1)
         print("OK: upgraded existing __hdd_mon_open with ex18a inject ensure hook")
-    elif "cupid_mon_schedule_inject(adapter);" in src and ("auto-scheduled inject create" in src or "ex18a HDD inject enabled" in src):
+    elif "cupid_mon_schedule_inject(adapter);" in src and "auto-scheduled inject create" in src:
         print("OK: ex18a async inject hook already present in __hdd_mon_open")
     elif "cupid_mon_record_adapter(adapter);" in src and "write mon_inject_enable=1 to schedule" in src and "cupid_mon_schedule_inject(adapter);" not in src.split("static int __hdd_mon_open")[1].split("hdd_wlan_start_modules")[0]:
         # Upgrade: old hook only recorded adapter (default off manual). Add auto-schedule.
@@ -735,11 +766,11 @@ if ("mon_tx: carrier_on" in src and
         new_auto = """		cupid_mon_record_adapter(adapter);
 		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
-			hdd_err_rl("cupid_inject: monitor up, auto-scheduled ex18a HDD inject create (mon_inject_enable=1) mon_vdev=%u",
+			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_enable=1) mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: monitor up (ex18a_hdd=%d) mon_vdev=%u; 方案C default helper route active",
-				   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);
+			hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=0) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+				   adapter->vdev_id);
 		}"""
         if old_manual in src:
             src = src.replace(old_manual, new_auto, 1)
@@ -759,7 +790,7 @@ broken = """\t\tmutex_lock(&g_cupid_inject_lock);
 \t\thdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
 \t\t\t   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
 fixed = """\t\tcupid_mon_record_adapter(adapter);
-\t\thdd_err_rl("cupid_inject: monitor up (ex18a_hdd=%d) mon_vdev=%u; 方案C default helper route active",
+\t\thdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
 \t\t\t   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
 if broken in src and "cupid_mon_record_adapter(adapter);" not in src.split("static int __hdd_mon_open")[1][:1200]:
     src = src.replace(broken, fixed, 1)
@@ -825,6 +856,41 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
         print("WARN: could not upgrade hdd_stop inject clear hook")
 
 
+# ---------------------------------------------------------------------------
+# cupid fix: destroy hidden inject STA vdev BEFORE stopping adapters on
+# con_mode 4->0 restore. hdd_stop_present_mode() -> hdd_stop_all_adapters()
+# -> hdd_stop_adapter() 走的是 hdd_stop_adapter_ext()，不经过 ndo_stop 的
+# hdd_stop() 钩子；hidden STA adapter 若残留为 orphan，FW 在 pdev 下电时
+# assert 导致整机重启。这里在 stop_all_adapters 之前显式销毁。
+# ---------------------------------------------------------------------------
+if "Release wakelock for monitor mode!" in src:
+    pm_anchor = (
+        "\tcase QDF_GLOBAL_MONITOR_MODE:\n"
+        "\t\thdd_info(\"Release wakelock for monitor mode!\");\n"
+        "\t\tqdf_wake_lock_release(&hdd_ctx->monitor_mode_wakelock,\n"
+        "\t\t\t\t      WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE);\n"
+        "\n"
+        "\t\t/* fallthrough */"
+    )
+    pm_repl = (
+        "\tcase QDF_GLOBAL_MONITOR_MODE:\n"
+        "\t\thdd_info(\"Release wakelock for monitor mode!\");\n"
+        "\t\tqdf_wake_lock_release(&hdd_ctx->monitor_mode_wakelock,\n"
+        "\t\t\t\t      WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE);\n"
+        "\n"
+        "\t\t/* cupid: 恢复前销毁 hidden STA inject vdev，避免 orphan。 */\n"
+        "\t\tcupid_mon_destroy_inject_adapter(hdd_ctx);\n"
+        "\n"
+        "\t\t/* fallthrough */"
+    )
+    if pm_anchor in src and "cupid_mon_destroy_inject_adapter(hdd_ctx);" not in src:
+        src = src.replace(pm_anchor, pm_repl, 1)
+        print("OK: patched hdd_stop_present_mode to destroy inject STA vdev before mode switch")
+    else:
+        print("WARN: hdd_stop_present_mode anchor not found (already patched or structure changed)")
+else:
+    print("WARN: could not add hdd_stop_present_mode inject teardown (anchor missing)")
+
 # ex18a: best-effort SSR revival for hidden inject vdev.
 # hdd_start_all_adapters() restarts monitor adapters after SSR but not our
 # hidden inject STA adapter (it is not UP). Revive inject vdev when monitor
@@ -880,11 +946,6 @@ if "cupid_inject: SSR revive" not in src:
 					hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
 						   adapter->vdev_id);
 				}
-				/* 方案C helper: FW state gone after SSR; destroy stale helper
-				 * WMI vdev state. It will be recreated on next TX.
-				 * Unconditional call is safe (checks initialized internally).
-				 */
-				cupid_mon_helper_stop();
 				break;
 			}
 			hdd_start_station_adapter(adapter);
@@ -904,11 +965,6 @@ if "cupid_inject: SSR revive" not in src:
 				hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
 					   adapter->vdev_id);
 			}
-			/* 方案C helper: FW state gone after SSR; destroy stale helper
-			 * WMI vdev state. It will be recreated on next TX.
-			 * Unconditional call is safe (checks initialized internally).
-			 */
-			cupid_mon_helper_stop();
 			break;"""
     if ssr_old in src:
         src = src.replace(ssr_old, ssr_new, 1)
@@ -980,12 +1036,11 @@ if "cupid_mon_helper_stop" not in wma_src:
 #define CUPID_MON_DESC_SEQ_MASK  0x0FFFU
 #define CUPID_MON_SLOT_COUNT     32U
 
-static bool mon_helper_enable = true;
+static bool mon_helper_enable = false;
 module_param(mon_helper_enable, bool, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
-		 "Route peerless monitor TX via hidden WMI-only helper vdev (1=on, 0=direct). "
-		 "Default ON (cupid/方案C): no HDD adapter, no orphan cupidinj0, "
-		 "safe for con_mode 4->0. Uses WMI mgmt + INCORRECT_KEY for deauth.");
+		 "Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). "
+		 "Default off: helper-vdev setup unstable on some cupid FW.");
 
 static uint mon_helper_vdev_type = 2; /* 3=AP (OP9P default), 2=STA (Loukious) */
 module_param(mon_helper_vdev_type, uint, 0644);
@@ -1488,33 +1543,12 @@ static void cupid_mon_helper_work(struct work_struct *work)
 		params.pdata = qdf_nbuf_data(nbuf);
 		params.qdf_ctx = cds_get_context(QDF_MODULE_ID_QDF_DEVICE);
 		params.tx_type = GENERIC_NODOWLOAD_ACK_COMP_INDEX;
-		params.tx_flags = 0;
-
-		/* 方案C: 6490 FW needs MGMT_TX_USE_INCORRECT_KEY for deauth/disassoc
-		 * on no-peer helper STA vdev, else TX_COMP status=1 (DISCARD).
-		 * Directed deauth/disassoc is also rejected on this no-peer vdev;
-		 * rewrite RA(addr1) to broadcast for Stryker/aireplay compat.
-		 */
-		{
-			uint8_t *__fc = (uint8_t *)qdf_nbuf_data(nbuf);
-			uint16_t __fl = params.frm_len;
-			if (__fc && __fl >= 2 && (__fc[0] == 0xc0 || __fc[0] == 0xa0)) {
-				params.tx_flags |= MGMT_TX_USE_INCORRECT_KEY;
-				if (__fl >= 10 && !(__fc[4] == 0xff && __fc[5] == 0xff &&
-				    __fc[6] == 0xff && __fc[7] == 0xff &&
-				    __fc[8] == 0xff && __fc[9] == 0xff)) {
-					wma_err_rl("mon_helper: rewrite directed deauth/disassoc to broadcast");
-					__fc[4] = 0xff; __fc[5] = 0xff; __fc[6] = 0xff;
-					__fc[7] = 0xff; __fc[8] = 0xff; __fc[9] = 0xff;
-				}
-			}
-		}
 
 		if (!params.qdf_ctx) {
 			status = QDF_STATUS_E_INVAL;
 		} else {
-			/* WMI-only helper has no objmgr vdev; use 2-arg WMI layer send. */
-			status = wmi_mgmt_unified_cmd_send(wma->wmi_handle, &params);
+			status = wmi_mgmt_unified_cmd_send(wma->wmi_handle,
+							   &params);
 		}
 		if (QDF_IS_STATUS_ERROR(status)) {
 			spin_lock_irqsave(&g_cupid_mon.lock, flags);
@@ -1528,9 +1562,9 @@ static void cupid_mon_helper_work(struct work_struct *work)
 			qdf_nbuf_free(nbuf);
 		} else {
 			atomic64_inc(&g_cupid_mon.wmi_submitted);
-			wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u flags=0x%x sub=%lld",
+			wma_err_rl("mon_helper: TX_SUB desc=0x%x vdev=%u freq=%u len=%u sub=%lld",
 				   desc_id, params.vdev_id, chanfreq,
-				   params.frm_len, (unsigned)params.tx_flags,
+				   params.frm_len,
 				   atomic64_read(&g_cupid_mon.wmi_submitted));
 		}
 	}
@@ -1586,9 +1620,10 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
     )
     tx_replace = (
         "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
-        "\t\t/* 方案C default: hidden WMI-only helper vdev path.\n"
-        "\t\t * No HDD adapter/netdev, no orphan cupidinj0, no con_mode 4->0 reboot.\n"
-        "\t\t * FW state is cleaned by PSOC idle shutdown / helper destroy.\n"
+        "\t\t/* Debug/opt-in: hidden helper vdev path.\n"
+        "\t\t * DISABLED by default (mon_helper_enable=false) because\n"
+        "\t\t * WMI-level helper vdev creation can destabilize FW on this\n"
+        "\t\t * device. Enable only for explicit experiments.\n"
         "\t\t */\n"
         "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
         "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
@@ -2115,10 +2150,25 @@ else:
         else:
             print("WARN: could not find safe no-peer TX block to upgrade for ex18a inject vdev")
 
-    # 方案C (cupid): keep mon_helper_enable default ON.
-    # WMI-only helper vdev has no HDD adapter, so no orphan cupidinj0 and no
-    # con_mode 4->0 reboot. TX path includes MGMT_TX_USE_INCORRECT_KEY + broadcast
-    # rewrite for deauth/disassoc (proven on 6490).
+    # Safety: helper-vdev setup crashes on some cupid FW; keep default off.
+    # The ex18a hidden STA inject vdev is independent of mon_helper_enable.
+    bad_def = (
+        "static bool mon_helper_enable = true;\n"
+        "module_param(mon_helper_enable, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_helper_enable,\n"
+        "\t\t \"Route peerless monitor TX via hidden helper vdev (1=on default, 0=direct).\");"
+    )
+    good_def = (
+        "static bool mon_helper_enable = false;\n"
+        "module_param(mon_helper_enable, bool, 0644);\n"
+        "MODULE_PARM_DESC(mon_helper_enable,\n"
+        "\t\t \"Route peerless monitor TX via hidden helper vdev (1=on, 0=direct). \"\n"
+        "\t\t \"Default off: helper-vdev setup unstable on some cupid FW.\");"
+    )
+    if bad_def in wma_src:
+        wma_src = wma_src.replace(bad_def, good_def, 1)
+        upgraded = True
+        print("OK: restored mon_helper_enable default to false (safety)")
 
     # Default direct_dp off: when helper is disabled this selects the
     # safe mgmt descriptor/WMI path (no helper vdev creation, no crash).
