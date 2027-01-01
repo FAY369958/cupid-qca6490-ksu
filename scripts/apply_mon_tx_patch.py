@@ -1,6 +1,17 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v44) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v45) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+
+v45 = 根治退出卡死（保留 cupidinj0 注入路线）：
+  - 真相链：v39 的"con_mode 恢复前销毁 cupidinj0"钩子 anchor 从未匹配
+    （编译进去但从未被调用 -> cupidinj0 恒为 orphan -> FW 侧 vdev delete
+    超时/assert -> 卡死重启）；v40 修好 anchor 的本地匹配但 CI pinned 树
+    仍不匹配；v41-v44 干脆删掉了钩子。也就是说销毁逻辑从未真正生效过。
+  - v45 恢复销毁钩子并加三级 anchor fallback（R1 精确 / R2 宽松 /
+    R3 cleanup_scan_queue+stop_all 相邻结构），任一命中即接线。
+  - 新增 FW prewipe：销毁前直接给 FW 发 VDEV_STOP + VDEV_DOWN（v39/v40
+    的销毁缺这一步），让 SME 后续的 WMI_VDEV_DELETE 能被 FW 确认，
+    而不是 13s 超时后 SSR。分步计时日志保留，卡在哪一步一目了然。
 
 v44 = 方向纠正（真机结论：直连 DP 路线伴随退出卡死/联网卡死/bootloop，不采用）：
   - mon_inject_legacy 默认 TRUE：恢复 build-38/39 已验证的 cupidinj0 +
@@ -260,6 +271,15 @@ static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *
 		   inj->vdev_id,
 		   test_bit(DEVICE_IFACE_OPENED, &inj->event_flags) ? 1 : 0,
 		   test_bit(SME_SESSION_OPENED, &inj->event_flags) ? 1 : 0);
+	/* cupid v45: firmware prewipe - put the hidden STA vdev into idle
+	 * BEFORE the SME teardown, so the WMI_VDEV_DELETE issued by SME gets
+	 * confirmed instead of timing out (~13s) and triggering SSR.
+	 */
+	{
+		extern void cupid_mon_helper_prewipe(uint8_t vdev_id);
+
+		cupid_mon_helper_prewipe(inj->vdev_id);
+	}
 	hdd_stop_adapter(hdd_ctx, inj);
 	hdd_err_rl("cupid_inject: destroy stop_adapter done vdev=%u took=%ums",
 		   inj->vdev_id, jiffies_to_msecs(jiffies - t0));
@@ -1158,6 +1178,7 @@ if "cupid_mon_helper_stop();" not in src:
     src = src.replace(hdd_stop_sig,
                       "extern void cupid_mon_helper_stop(void);\n"
                       "extern uint8_t g_cupid_inject_tx_vdev;\n\n" + hdd_stop_sig, 1)
+
     assert src.count(stop_anchor) == 1, "stop_anchor mismatch in wlan_hdd_main.c"
     src = src.replace(stop_anchor, stop_replace, 1)
     print("OK: patched hdd_stop teardown hook in wlan_hdd_main.c")
@@ -1178,12 +1199,62 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
 
 
 # ---------------------------------------------------------------------------
-# cupid v41: hdd_stop_present_mode 的 inject vdev 销毁钩子已删除。
-# 默认路线（direct DP exception TX on monitor vdev）不创建任何隐藏 vdev，
-# con_mode 4->0 / 关闭监听时没有需要清理的注入上下文，SK 的关闭命令
-# 不会再与之冲突。旧 cupidinj0 路线仅在 mon_inject_legacy=1 时启用，
-# 使用它后应先 `echo 0 > mon_inject_legacy` 并 ifdown monitor 再切模式。
+# cupid v45: hdd_stop_present_mode 销毁钩子已恢复（v39 首创、v40 修 anchor
+# 未在 CI 命中、v41-v44 删除）。三级 anchor fallback + FW prewipe，
+# 接线代码见下方 present-mode teardown 块。
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# cupid v45: destroy hidden inject STA vdev BEFORE hdd_stop_all_adapters on
+# con_mode 4->0 restore (present-mode teardown). v39 had this hook but its
+# anchor never matched (compiled, never called); v40 regex fixed local match
+# yet still WARNed on CI pinned tree; v41-v44 dropped the hook entirely, so
+# cupidinj0 always died as orphan -> FW vdev-delete hang / assert on restore.
+# Try three anchors in order; any hit wires the destroy call in:
+#   R1: exact v40 structure (case + Release wakelock + wake_lock_release)
+#   R2: tolerant wakelock match (field name / params may differ on pinned)
+#   R3: cleanup_scan_queue + stop_all adjacency inside present-mode
+# ---------------------------------------------------------------------------
+if "cupid_mon_destroy_inject_adapter(hdd_ctx);" not in src:
+    pm_ins_c = (
+        '\t\t/* cupid v45: destroy hidden STA inject vdev before mode switch; '
+        'avoids orphan cupidinj0 FW vdev-delete hang / assert on restore. */\n'
+        '\t\tcupid_mon_destroy_inject_adapter(hdd_ctx);\n\n'
+    )
+    pm_done = 0
+    pm_pat1 = re.compile(
+        r'(\tcase QDF_GLOBAL_MONITOR_MODE:\n'
+        r'\t\thdd_info\("Release wakelock for monitor mode!"\);\n'
+        r'\t\tqdf_wake_lock_release\(&hdd_ctx->monitor_mode_wakelock,\n'
+        r'[ \t]*WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE\);\n)'
+    )
+    src, pm_n1 = pm_pat1.subn('\\1\n' + pm_ins_c, src, count=1)
+    if pm_n1:
+        pm_done = 1
+    if not pm_done:
+        pm_pat2 = re.compile(
+            r'(\tcase QDF_GLOBAL_MONITOR_MODE:\n'
+            r'[^\n]*Release wakelock for monitor mode[^\n]*\n'
+            r'[^\n]*qdf_wake_lock_release\(&hdd_ctx->monitor_mode_wakelock[^\n]*\n'
+            r'[ \t]*[^\n]*\n)'
+        )
+        src, pm_n2 = pm_pat2.subn('\\1\n' + pm_ins_c, src, count=1)
+        if pm_n2:
+            pm_done = 1
+    if not pm_done:
+        pm_pat3 = re.compile(
+            r'([ \t]*wlan_cfg80211_cleanup_scan_queue\(hdd_ctx->pdev, NULL\);\n'
+            r'[ \t]*hdd_stop_all_adapters\(hdd_ctx\);\n)'
+        )
+        src, pm_n3 = pm_pat3.subn(pm_ins_c + '\\1', src, count=1)
+        if pm_n3:
+            pm_done = 1
+    if pm_done:
+        print("OK: wired cupid_mon_destroy_inject_adapter into present-mode teardown")
+    else:
+        print("WARN: present-mode teardown anchors not found; destroy hook stays unwired")
+else:
+    print("INFO: present-mode inject destroy already wired")
 
 # ex18a: best-effort SSR revival for hidden inject vdev.
 # hdd_start_all_adapters() restarts monitor adapters after SSR but not our
@@ -1538,6 +1609,25 @@ void cupid_mon_helper_stop(void)
 	WRITE_ONCE(g_cupid_mon.stopping, false);
 	spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 	wma_err("mon_helper: STOP cleanup complete");
+}
+
+void cupid_mon_helper_prewipe(uint8_t vdev_id);
+void cupid_mon_helper_prewipe(uint8_t vdev_id)
+{
+	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
+
+	if (!wma || !wma->wmi_handle || vdev_id == 0xFF)
+		return;
+	/* cupid v45: give firmware a head start on the hidden STA vdev
+	 * teardown. The SME-issued WMI_VDEV_DELETE during con_mode restore
+	 * times out (~13s) -> SSR on real devices. Sending VDEV_STOP (and a
+	 * best-effort VDEV_DOWN) directly puts the FW vdev into idle so the
+	 * subsequent delete gets confirmed. Fire-and-forget; FW rejects for
+	 * states it dislikes are expected and harmless. */
+	wmi_unified_vdev_stop_send(wma->wmi_handle, vdev_id);
+	msleep(50);
+	wmi_unified_vdev_down_send(wma->wmi_handle, vdev_id);
+	wma_err("mon_helper: prewipe vdev=%u stop+down sent", vdev_id);
 }
 
 static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
