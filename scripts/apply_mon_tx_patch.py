@@ -1137,9 +1137,9 @@ if "cupid_mon_helper_stop();" not in src:
         "\t\t\t * FW vdev delete during con_mode switch can hang (historical\n"
         "\t\t\t * SSR root cause). Warn loudly so it is not mistaken for a\n"
         "\t\t\t * direct-DP-path failure. */\n"
-        "\t\t\tif (g_cupid_inject_adapter)\n"
+        "\t\t\tif (g_cupid_inject_tx_vdev != 0xFF)\n"
         "\t\t\t\thdd_err_rl(\"cupid_inject: WARNING cupidinj0 vdev=%u still present; con_mode switch may hang - disable legacy before switching\",\n"
-        "\t\t\t\t\t   g_cupid_inject_adapter->vdev_id);\n"
+        "\t\t\t\t\t   g_cupid_inject_tx_vdev);\n"
         "\t\t}\n"
         "\t}\n\n"
         + stop_anchor
@@ -1147,7 +1147,8 @@ if "cupid_mon_helper_stop();" not in src:
     hdd_stop_sig = "static int hdd_stop(struct net_device *net_dev)"
     assert src.count(hdd_stop_sig) == 1, "hdd_stop_sig mismatch in wlan_hdd_main.c"
     src = src.replace(hdd_stop_sig,
-                      "extern void cupid_mon_helper_stop(void);\n\n" + hdd_stop_sig, 1)
+                      "extern void cupid_mon_helper_stop(void);\n"
+                      "extern uint8_t g_cupid_inject_tx_vdev;\n\n" + hdd_stop_sig, 1)
     assert src.count(stop_anchor) == 1, "stop_anchor mismatch in wlan_hdd_main.c"
     src = src.replace(stop_anchor, stop_replace, 1)
     print("OK: patched hdd_stop teardown hook in wlan_hdd_main.c")
