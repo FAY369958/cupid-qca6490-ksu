@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v43) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v44) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+
+v44 = 方向纠正（真机结论：直连 DP 路线伴随退出卡死/联网卡死/bootloop，不采用）：
+  - mon_inject_legacy 默认 TRUE：恢复 build-38/39 已验证的 cupidinj0 +
+    WMI 注入路线（抓包/注入/扫描全部正常，TX 成功率 96%）。
+  - mon_inject_dp 默认 FALSE：直连 DP exception 路线降级为实验参数。
+  - 退出卡死为 cupidinj0 固有 FW 层遗留问题（build-38/39 相同）：退出监听/
+    con_mode 恢复前请先 `echo 0 > mon_inject_legacy` 并确认 hdd_stop 的
+    WARNING 不再出现；根治方案为后续 self-peer（monitor vdev 上
+    WMI self peer，无独立 FW vdev，退出零清理），待验证。
 
 v43 = v42 + 全面自查修复：
   1. mon_open 时 objmgr vdev 尚未 attach（dmesg 实证 vdev_id=255）：
@@ -147,17 +156,17 @@ static const struct kernel_param_ops cupid_mon_inject_legacy_ops = {
 module_param_cb(mon_inject_legacy, &cupid_mon_inject_legacy_ops,
 		&cupid_mon_inject_legacy, 0644);
 MODULE_PARM_DESC(mon_inject_legacy,
-		 "0=direct DP exception TX on the monitor vdev (v41 default), "
-		 "1=OLD hidden cupidinj0 STA + WMI mgmt TX route (build-38, "
-		 "debug only). Disable (echo 0) before con_mode switch when "
+		 "1=hidden cupidinj0 STA + WMI mgmt TX route (v44 DEFAULT, "
+		 "proven capture+inject). 0=direct DP exception TX on the monitor "
+		 "vdev (experimental). Disable (echo 0) before con_mode switch when "
 		 "legacy was used.");
 
 module_param_named(mon_inject_dp, cupid_mon_inject_dp, bool, 0644);
 MODULE_PARM_DESC(mon_inject_dp,
-		 "Use the direct DP exception TX path on the monitor vdev "
-		 "(1=default; 0=capture-only recovery mode: monitor TX is "
-		 "dropped, RX capture keeps working - use this to isolate "
-		 "firmware instability caused by monitor-vdev TX).");
+		 "EXPERIMENTAL direct DP exception TX on the monitor vdev "
+		 "(0=DEFAULT/OFF; legacy route is used instead). Set 1 only for "
+		 "debugging the direct-DP experiment - real-device testing showed "
+		 "instability with this route active.");
 
 module_param_named(mon_inject_rate, cupid_mon_inject_rate, bool, 0644);
 MODULE_PARM_DESC(mon_inject_rate,
@@ -848,8 +857,8 @@ if "/* cupid v41 forward decls" not in src:
                     print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
     decls = """/* cupid v41/v42 forward decls (defs placed near mon ops) */
-bool cupid_mon_inject_legacy = false;
-bool cupid_mon_inject_dp = true;
+bool cupid_mon_inject_legacy = true;  /* cupid v44: default = proven cupidinj0 route */
+bool cupid_mon_inject_dp = false;     /* cupid v44: direct-DP route is experimental */
 bool cupid_mon_inject_rate = false;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
