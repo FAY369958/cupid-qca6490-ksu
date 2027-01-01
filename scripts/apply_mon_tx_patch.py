@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v39) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v40) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
-v39 = build-38 基线（能抓包+注入：mon_inject_enable=true / mon_helper_enable=false）
-    + con_mode 4->0 恢复时销毁 hidden STA inject vdev 的 teardown 钩子
-      (cupid_mon_destroy_inject_adapter -> hdd_stop_present_mode)
+v40 = v39 + 修复 teardown 钩子从未生效的根因：
+  v39 的 hdd_stop_present_mode anchor 在 wakelock release 与
+  /* fallthrough */ 之间多了一个空行，而 cupid 实际源码里这两行紧挨，
+  精确匹配永远失败（CI WARN: anchor not found），钩子编译进 ko 但从未
+  被调用，cupidinj0 仍 orphan（等同 build-38）。
+  v40 改用容忍空白差异的正则插入，并给销毁钩子加分步计时日志。
 
 Pinned baseline (sources.json):
   - qcacld-3.0        @ ac312f8b
@@ -29,6 +32,7 @@ Layers:
                       (monitor/poll TX completion drain).
 """
 import pathlib
+import re
 import sys
 
 hdd_path = pathlib.Path(sys.argv[1]).resolve()
@@ -173,6 +177,7 @@ static void cupid_mon_forget_inject_adapter(void)
 static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *hdd_ctx)
 {
 	struct hdd_adapter *inj;
+	unsigned long t0;
 
 	mutex_lock(&g_cupid_inject_lock);
 	inj = g_cupid_inject_adapter;
@@ -183,14 +188,27 @@ static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *
 	g_cupid_inject_gen++; /* invalidate in-flight async create */
 	mutex_unlock(&g_cupid_inject_lock);
 
-	if (!inj || inj->magic != WLAN_HDD_ADAPTER_MAGIC)
+	if (!inj || inj->magic != WLAN_HDD_ADAPTER_MAGIC) {
+		hdd_err_rl("cupid_inject: destroy skip inj=%pK magic_ok=%d",
+			   inj,
+			   inj ? inj->magic == WLAN_HDD_ADAPTER_MAGIC : 0);
 		return;
+	}
 
-	hdd_err_rl("cupid_inject: destroying hidden STA inject vdev=%u",
-		   inj->vdev_id);
+	t0 = jiffies;
+	hdd_err_rl("cupid_inject: destroy begin vdev=%u iface_opened=%u session_opened=%u",
+		   inj->vdev_id,
+		   test_bit(DEVICE_IFACE_OPENED, &inj->event_flags) ? 1 : 0,
+		   test_bit(SME_SESSION_OPENED, &inj->event_flags) ? 1 : 0);
 	hdd_stop_adapter(hdd_ctx, inj);
+	hdd_err_rl("cupid_inject: destroy stop_adapter done vdev=%u took=%ums",
+		   inj->vdev_id, jiffies_to_msecs(jiffies - t0));
 	hdd_deinit_adapter(hdd_ctx, inj, false);
+	hdd_err_rl("cupid_inject: destroy deinit_adapter done vdev=%u took=%ums",
+		   inj->vdev_id, jiffies_to_msecs(jiffies - t0));
 	hdd_close_adapter(hdd_ctx, inj, false);
+	hdd_err_rl("cupid_inject: destroy close_adapter done vdev=%u took=%ums",
+		   inj->vdev_id, jiffies_to_msecs(jiffies - t0));
 }
 
 static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
@@ -864,30 +882,32 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
 # assert 导致整机重启。这里在 stop_all_adapters 之前显式销毁。
 # ---------------------------------------------------------------------------
 if "Release wakelock for monitor mode!" in src:
-    pm_anchor = (
-        "\tcase QDF_GLOBAL_MONITOR_MODE:\n"
-        "\t\thdd_info(\"Release wakelock for monitor mode!\");\n"
-        "\t\tqdf_wake_lock_release(&hdd_ctx->monitor_mode_wakelock,\n"
-        "\t\t\t\t      WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE);\n"
-        "\n"
-        "\t\t/* fallthrough */"
-    )
-    pm_repl = (
-        "\tcase QDF_GLOBAL_MONITOR_MODE:\n"
-        "\t\thdd_info(\"Release wakelock for monitor mode!\");\n"
-        "\t\tqdf_wake_lock_release(&hdd_ctx->monitor_mode_wakelock,\n"
-        "\t\t\t\t      WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE);\n"
-        "\n"
-        "\t\t/* cupid: 恢复前销毁 hidden STA inject vdev，避免 orphan。 */\n"
-        "\t\tcupid_mon_destroy_inject_adapter(hdd_ctx);\n"
-        "\n"
-        "\t\t/* fallthrough */"
-    )
-    if pm_anchor in src and "cupid_mon_destroy_inject_adapter(hdd_ctx);" not in src:
-        src = src.replace(pm_anchor, pm_repl, 1)
-        print("OK: patched hdd_stop_present_mode to destroy inject STA vdev before mode switch")
+    # cupid v40 fix: v39 exact anchor carried an extra blank line between
+    # the wakelock release and /* fallthrough */ which does not exist in
+    # the real source, so it never matched and the destroy hook was
+    # compiled but never called (CI WARN: anchor not found). Use a
+    # whitespace-tolerant regex instead; guarded against double-insert.
+    if "cupid_mon_destroy_inject_adapter(hdd_ctx);" not in src:
+        pm_pat = re.compile(
+            r'(\tcase QDF_GLOBAL_MONITOR_MODE:\n'
+            r'\t\thdd_info\("Release wakelock for monitor mode!"\);\n'
+            r'\t\tqdf_wake_lock_release\(&hdd_ctx->monitor_mode_wakelock,\n'
+            r'[ \t]*WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE\);\n)'
+        )
+        pm_ins = (
+            '\\1'
+            '\t\t/* cupid: destroy hidden STA inject vdev before mode switch; '
+            'avoids orphan cupidinj0 FW assert on con_mode restore. */\n'
+            '\t\tcupid_mon_destroy_inject_adapter(hdd_ctx);\n\n'
+        )
+        src, pm_n = pm_pat.subn(pm_ins, src, count=1)
+        if pm_n:
+            print("OK: patched hdd_stop_present_mode to destroy inject STA vdev before mode switch")
+        else:
+            print("WARN: hdd_stop_present_mode anchor not found (structure changed); "
+                  "teardown hook will stay dead - inspect source around 'Release wakelock'")
     else:
-        print("WARN: hdd_stop_present_mode anchor not found (already patched or structure changed)")
+        print("INFO: hdd_stop_present_mode inject teardown already present")
 else:
     print("WARN: could not add hdd_stop_present_mode inject teardown (anchor missing)")
 
