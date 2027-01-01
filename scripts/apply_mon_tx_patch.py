@@ -1,6 +1,16 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v42) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v43) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+
+v43 = v42 + 全面自查修复：
+  1. mon_open 时 objmgr vdev 尚未 attach（dmesg 实证 vdev_id=255）：
+     carrier_on/TX 队列启动改为无条件执行（netdev 层状态，不依赖 vdev_id）；
+     raw_encap/flow_pool_map 在首帧 TX 时 lazy 补做（幂等）——修复 v40 以来
+     这两个 vdev 参数操作实际作用在无效 vdev_id 上的缺陷。
+  2. DP_TX completion status != 0 时 rate-limited 打日志，dmesg 可直接观察
+     FW 拒绝注入帧的证据（配合 mon_stats 的 dp_ok/dp_err）。
+  3. hdd_stop 钩子检测 cupidinj0 残留并告警：legacy 会话退出前忘关
+     mon_inject_legacy 时，提示 con_mode 切换的 vdev delete 卡死风险。
 
 v42 = v41 + 真机反馈加固（QCA6490 真机数据显示 v41 直连 DP 路线 TX 链路通畅：
 dp_sub=2990 dp_fail=0 dp_rel=2990，但退出/切模式阶段仍出现卡死重启，根因未定）：
@@ -472,6 +482,7 @@ static netdev_tx_t cupid_mon_xmit_dp_exc(struct sk_buff *skb,
 	uint8_t rate_500k = 0, mcs_idx = 0;
 	bool has_rate = false, has_mcs = false;
 	static int dp_exc_limit_done;
+	static int dp_exc_vdev_ready;
 	static uint16_t dp_cookie = 0xC1D0;
 
 	extern void cupid_mon_dp_submit_notify(int ok);
@@ -553,6 +564,24 @@ static netdev_tx_t cupid_mon_xmit_dp_exc(struct sk_buff *skb,
 		}
 		exc.valid_retries = 1;
 		exc.retry_limit = 1; /* transmit once, no retries */
+	}
+
+	if (!dp_exc_vdev_ready && adapter->vdev_id != 0xFF) {
+		/* cupid v43: mon_open runs before the objmgr vdev attaches
+		 * (vdev_id=0xFF there), so the raw-encap vdev param and the TX
+		 * flow-pool mapping may have been skipped. Redo them lazily on
+		 * the first frame when vdev_id is guaranteed valid; both are
+		 * idempotent (param set + create_flow_pool reattach). */
+		cdp_config_param_type vdev_param = {0};
+		QDF_STATUS raw_status;
+
+		vdev_param.cdp_vdev_param_tx_encap = htt_cmn_pkt_type_raw;
+		raw_status = cdp_txrx_set_vdev_param(soc, adapter->vdev_id,
+						     CDP_TX_ENCAP_TYPE, vdev_param);
+		(void)cdp_flow_pool_map(soc, OL_TXRX_PDEV_ID, adapter->vdev_id);
+		dp_exc_vdev_ready = 1;
+		hdd_err_rl("mon_tx: lazy raw_encap+pool_map vdev=%u st=%d",
+			   adapter->vdev_id, raw_status);
 	}
 
 	if (!dp_exc_limit_done) {
@@ -857,19 +886,29 @@ else:
 if "mon_tx: carrier_on" not in src:
     old_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");"""
     new_open = """		hdd_err("hdd_wlan_start_modules() successful !");
-		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
-		 * Process context only. Default OFF (can hang on some FW).
-		 * Enable only after confirming FW accepts this vdev lifecycle.
+		/* cupid v43: monitor up. Default route = direct DP exception TX on
+		 * this monitor vdev (no hidden vdev). Legacy cupidinj0 only when
+		 * mon_inject_legacy=1.
 		 */
 		cupid_mon_record_adapter(adapter);
 		if (cupid_mon_inject_legacy) {
 			cupid_mon_schedule_inject(adapter);
-			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_legacy=1) mon_vdev=%u",
+			hdd_err_rl("cupid_inject: legacy enabled, async create scheduled mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: monitor up (mon_inject_legacy=0) mon_vdev=%u; write mon_inject_legacy=1 to schedule",
+			hdd_err_rl("cupid_inject: legacy off (route=%s) mon_vdev=%u",
+				   cupid_mon_inject_dp ? "dp_exc" : "rx_only",
 				   adapter->vdev_id);
 		}
+		/* cupid v43: carrier/queues are netdev-level state and MUST NOT be
+		 * gated on vdev_id - at mon_open time the objmgr vdev may not be
+		 * attached yet (vdev_id=0xFF), but the TX queues still need to be
+		 * started or raw-socket frames get dropped.
+		 */
+		netif_carrier_on(dev);
+		netif_tx_start_all_queues(dev);
+		hdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
+			adapter->vdev_id, adapter->device_mode);
 		if (adapter->vdev_id != 0xFF) {
 \t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
 \t\t\tcdp_config_param_type vdev_param = {0};
@@ -888,18 +927,14 @@ if "mon_tx: carrier_on" not in src:
 \t\t\t */
 \t\t\tif (soc) {
 \t\t\t\tQDF_STATUS __map_st = cdp_flow_pool_map(soc,
-\t\t\t\t\tOL_TXRX_PDEV_ID, adapter->vdev_id);
+\t\t\t\t\t\tOL_TXRX_PDEV_ID, adapter->vdev_id);
 \t\t\t\thdd_err("mon_tx: flow_pool_map vdev=%u pdev=%u st=%d",
-\t\t\t\t\tadapter->vdev_id, (unsigned)OL_TXRX_PDEV_ID,
-\t\t\t\t\t__map_st);
+\t\t\t\t\t\tadapter->vdev_id, (unsigned)OL_TXRX_PDEV_ID,
+\t\t\t\t\t\t__map_st);
 \t\t\t}
-\t\t\tnetif_carrier_on(dev);
-\t\t\tnetif_tx_start_all_queues(dev);
-\t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
-\t\t\t\tadapter->vdev_id, adapter->device_mode);
 \t\t} else {
-\t\t\thdd_err("mon_tx: skip carrier_on (vdev=255 mode=%d)",
-\t\t\t\tadapter->device_mode);
+\t\t\thdd_err("mon_tx: vdev not attached yet (vdev=255), "
+\t\t\t\t"raw_encap/flow_pool deferred to first TX");
 \t\t}"""
     assert src.count(old_open) == 1, "old_open mismatch in wlan_hdd_main.c"
     src = src.replace(old_open, new_open, 1)
@@ -1098,6 +1133,13 @@ if "cupid_mon_helper_stop();" not in src:
         "\t\tif (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE) {\n"
         "\t\t\tcupid_mon_helper_stop();\n"
         "\t\t\tcupid_mon_clear_inject_adapter();\n"
+        "\t\t\t/* cupid v43: legacy inject STA may still be alive here; its\n"
+        "\t\t\t * FW vdev delete during con_mode switch can hang (historical\n"
+        "\t\t\t * SSR root cause). Warn loudly so it is not mistaken for a\n"
+        "\t\t\t * direct-DP-path failure. */\n"
+        "\t\t\tif (g_cupid_inject_adapter)\n"
+        "\t\t\t\thdd_err_rl(\"cupid_inject: WARNING cupidinj0 vdev=%u still present; con_mode switch may hang - disable legacy before switching\",\n"
+        "\t\t\t\t\t   g_cupid_inject_adapter->vdev_id);\n"
         "\t\t}\n"
         "\t}\n\n"
         + stop_anchor
@@ -1395,10 +1437,12 @@ void cupid_mon_dp_release_notify(uint8_t comp_status)
 	 * reports the frame was actually transmitted (status 0) or
 	 * rejected/failed. This is the key signal to tell "TX works" apart
 	 * from "TX completes with error" on the direct DP path. */
-	if (comp_status == 0)
+	if (comp_status == 0) {
 		atomic64_inc(&g_cupid_mon.dp_rel_ok);
-	else
+	} else {
 		atomic64_inc(&g_cupid_mon.dp_rel_err);
+		wma_err_rl("mon_tx: DP_TX_ERR completion status=%u", comp_status);
+	}
 }
 
 static void cupid_mon_helper_destroy(tp_wma_handle wma)
