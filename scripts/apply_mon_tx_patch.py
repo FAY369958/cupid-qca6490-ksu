@@ -170,7 +170,7 @@ static void cupid_mon_forget_inject_adapter(void)
  * 用正常 HDD teardown 序列彻底销毁，避免 orphan vdev 触发 FW assert。
  * 只在 mode switch 路径调用；普通 monitor ifdown 仍复用 adapter。
  */
-static void cupid_mon_destroy_inject_adapter(struct hdd_context *hdd_ctx)
+static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *hdd_ctx)
 {
 	struct hdd_adapter *inj;
 
@@ -566,7 +566,7 @@ static uint8_t cupid_mon_get_inject_vdev_id(void);
 static void cupid_mon_clear_inject_adapter(void);
 static void cupid_mon_forget_inject_adapter(void);
 static void cupid_mon_record_adapter(struct hdd_adapter *mon_adapter);
-static void cupid_mon_destroy_inject_adapter(struct hdd_context *hdd_ctx);
+static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *hdd_ctx);
 QDF_STATUS hdd_stop_adapter(struct hdd_context *hdd_ctx,
 			    struct hdd_adapter *adapter);
 void hdd_deinit_adapter(struct hdd_context *hdd_ctx,
