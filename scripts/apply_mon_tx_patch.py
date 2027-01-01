@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v41) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v42) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
-v41 = 新注入路线（默认）：直接在 monitor vdev（con_mode=4 的 wlan0）上走
-DP exception 发送（cdp_tx_send_exc + htt_cmn_pkt_type_raw + HTT ext2 元数据）。
-不再创建 cupidinj0 隐藏 vdev、不再走 WMI mgmt TX：
-  - 关闭抓包 / con_mode 4->0 时没有任何隐藏上下文需要清理，SK 的关闭监听
-    命令不会与之冲突，不再出现 sme_vdev_delete 超时 -> SSR 卡死重启、
-    WiFi 需要重启才能恢复的问题。
+v42 = v41 + 真机反馈加固（QCA6490 真机数据显示 v41 直连 DP 路线 TX 链路通畅：
+dp_sub=2990 dp_fail=0 dp_rel=2990，但退出/切模式阶段仍出现卡死重启，根因未定）：
+  1. TX completion status 分离统计：dp_ok（status==0，FW 报告发送成功）与
+     dp_err（status!=0，FW 拒绝/失败）分开计数 —— 之前 dp_rel 只有总量，
+     无法区分“FW 真发了”还是“FW 收下但丢弃”。
+  2. 新增 mon_inject_dp 参数（默认 1）：置 0 = rx_only 纯抓包恢复模式
+     （monitor TX 直接丢弃，RX 抓包不受影响），用于隔离“monitor vdev 上
+     的 TX 是否是 FW 不稳定的诱因”，且不需要重新构建。
+  3. mon_stats route 显示三态：legacy / dp_exc / rx_only。
+
+默认路线不变：monitor vdev（con_mode=4 的 wlan0）直连 DP exception 发送
+（cdp_tx_send_exc + htt_cmn_pkt_type_raw + HTT ext2 元数据），不创建 cupidinj0：
   - peer_id=CDP_INVALID_PEER(0xffff) -> TCL 按 vdev->htt_tcl_metadata
     （VDEV_BASED、自身 vdev_id）路由，无需任何 peer。
-  - per-frame 可选速率/重传参数经扩展的 cdp_tx_exception_metadata
-    （cmn 头文件尾部新增字段）由 dp_tx.c 新 helper
+  - per-frame 可选速率/重传参数经扩展的 cdp_tx_exception_metadata 由
     dp_tx_add_injection_metadata() 写入 HTT ext2；默认关闭（mon_inject_rate）。
-  - 已验证的 build-38 隐藏 cupidinj0 + WMI 路线整体保留，开关为
-    mon_inject_legacy（默认 0=off）。仅 legacy 路线需要 mon_inject_legacy=0
-    复位后再做 con_mode 切换（遗留 teardown 风险只影响 legacy）。
-  - hdd_stop_present_mode 的销毁钩子已删除：默认路线无隐藏 vdev 可销毁。
+  - 旧 build-38 隐藏 cupidinj0 + WMI 路线保留，开关 mon_inject_legacy（默认 0）。
+    注意：legacy 会话结束后 cupidinj0 仍存在，con_mode 4->0 前必须
+    `echo 0 > mon_inject_legacy`；即便如此退出阶段仍可能触发历史上
+    sme_vdev_delete 超时问题（FW 侧清理），这是 legacy 固有风险。
 
 Pinned baseline (sources.json):
   - qcacld-3.0        @ ac312f8b
@@ -24,21 +29,20 @@ Pinned baseline (sources.json):
 
 Layers:
   1. wlan_hdd_main.c: radiotap TX validation, vdev_id guard, pData=buf,
-                      carrier_on + tx_queues_started; v41: monitor TX 分流 ——
-                      默认 cupid_mon_xmit_dp_exc()（radiotap 解析 +
-                      cdp_tx_send_exc 直发 monitor vdev），legacy 参数打开才
-                      走 wma_tx_packet 隐藏 vdev 路线；teardown 仍由
-                      hdd_stop() -> cupid_mon_helper_stop()（legacy 用）。
+                      carrier_on + tx_queues_started; v41/v42: monitor TX
+                      三级分流 —— legacy / dp_exc（cupid_mon_xmit_dp_exc）/
+                      rx_only；mon_inject_legacy、mon_inject_dp、
+                      mon_inject_rate 参数。
   2. wma_data.c:      legacy 隐藏 helper vdev 引擎（仅 legacy 用，保持原样），
-                      新增 cupid_mon_dp_submit_notify()，mon_stats 展示
-                      route/legacy/rate 与 dp 计数。
+                      cupid_mon_dp_submit_notify()；v42: release notify 按
+                      completion status 分离 dp_ok/dp_err，mon_stats 全量展示。
   3. wma_mgmt.c:      tagged desc_id (0xE000|seq) completion interception,
                       DMA unmap + qdf_nbuf_free (zero leak)（legacy WMI 用）。
   4. dp_tx.c:         allow non-DATA frames in dp_tx_prepare_raw() for raw
                       injection, report completion count in
                       dp_tx_desc_release() for DP_TX_DESC_FLAG_TO_FW frames;
-                      v41: dp_tx_add_injection_metadata() 挂到
-                      dp_tx_send_exception() 的 is_tx_sniffer 分支（ext2 补填）。
+                      dp_tx_add_injection_metadata() 挂到 dp_tx_send_exception()
+                      的 is_tx_sniffer 分支（ext2 补填）。
   4b. cdp_txrx_cmn_struct.h: cdp_tx_exception_metadata 尾部扩展
                       chanfreq/preamble/mcs/nss/bw/gi/retries 字段。
   5. dp_main.c:       dp_monitor_poll_tx_completions() in dp_interrupt_timer()
@@ -137,6 +141,13 @@ MODULE_PARM_DESC(mon_inject_legacy,
 		 "1=OLD hidden cupidinj0 STA + WMI mgmt TX route (build-38, "
 		 "debug only). Disable (echo 0) before con_mode switch when "
 		 "legacy was used.");
+
+module_param_named(mon_inject_dp, cupid_mon_inject_dp, bool, 0644);
+MODULE_PARM_DESC(mon_inject_dp,
+		 "Use the direct DP exception TX path on the monitor vdev "
+		 "(1=default; 0=capture-only recovery mode: monitor TX is "
+		 "dropped, RX capture keeps working - use this to isolate "
+		 "firmware instability caused by monitor-vdev TX).");
 
 module_param_named(mon_inject_rate, cupid_mon_inject_rate, bool, 0644);
 MODULE_PARM_DESC(mon_inject_rate,
@@ -623,17 +634,23 @@ static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 		return NETDEV_TX_OK;
 	}
 
-	/* cupid v41 route selection (MUST run before the skb is copied and
+	/* cupid v41/v42 route selection (MUST run before the skb is copied and
 	 * freed below; the direct DP path needs the skb itself):
-	 * default (mon_inject_legacy=0): direct DP exception TX on the
-	 * monitor vdev itself - no hidden vdev, no WMI mgmt TX, nothing to
-	 * tear down on capture stop / con_mode restore.
-	 * legacy (mon_inject_legacy=1): hidden cupidinj0 STA + WMI mgmt TX
-	 * (build-38 proven route, debugging only).
+	 * legacy=1  -> hidden cupidinj0 STA + WMI mgmt TX (build-38 route).
+	 * legacy=0, dp=1 (default) -> direct DP exception TX on the monitor
+	 *                             vdev itself - no hidden vdev, nothing to
+	 *                             tear down on stop/mode restore.
+	 * legacy=0, dp=0 -> capture-only recovery mode: drop TX, RX keeps
+	 *                   working (used to isolate FW instability).
 	 */
 	if (adapter->device_mode == QDF_MONITOR_MODE &&
-	    !cupid_mon_inject_legacy)
+	    !cupid_mon_inject_legacy) {
+		if (!cupid_mon_inject_dp) {
+			kfree_skb(skb);
+			return NETDEV_TX_OK;
+		}
 		return cupid_mon_xmit_dp_exc(skb, adapter, rtap_len, frm_len);
+	}
 
 	hdd_err_rl("mon_tx: legacy route (cupidinj0) mon_vdev=%u len=%u rtap=%u",
 		   adapter->vdev_id, frm_len, rtap_len);
@@ -801,8 +818,9 @@ if "/* cupid v41 forward decls" not in src:
                 else:
                     print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
-    decls = """/* cupid v41 forward decls (defs placed near mon ops) */
+    decls = """/* cupid v41/v42 forward decls (defs placed near mon ops) */
 bool cupid_mon_inject_legacy = false;
+bool cupid_mon_inject_dp = true;
 bool cupid_mon_inject_rate = false;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
@@ -1310,6 +1328,8 @@ struct cupid_mon_helper_ctx {
 	atomic64_t dp_submitted;
 	atomic64_t dp_failed;
 	atomic64_t dp_released;
+	atomic64_t dp_rel_ok;   /* cupid v42: completion status==0 */
+	atomic64_t dp_rel_err;  /* cupid v42: completion status!=0 */
 	atomic64_t wmi_submitted;
 	atomic64_t wmi_ok;
 	atomic64_t wmi_err;
@@ -1319,19 +1339,22 @@ static struct cupid_mon_helper_ctx g_cupid_mon;
 
 static int cupid_mon_stats_get(char *buf, const struct kernel_param *kp)
 {
-	/* cupid v41: HDD globals (same module) - show which TX route is
+	/* cupid v41/v42: HDD globals (same module) - show which TX route is
 	 * active for monitor frames. */
 	extern bool cupid_mon_inject_legacy;
 	extern bool cupid_mon_inject_rate;
+	extern bool cupid_mon_inject_dp;
 
 	return scnprintf(buf, PAGE_SIZE,
-		"route=%s legacy=%u rate=%u "
+		"route=%s legacy=%u rate=%u dp=%u "
 		"ready=%u helper_vdev=%u mon_vdev=%u freq=%u stopping=%u "
-		"dp_sub=%lld dp_fail=%lld dp_rel=%lld "
+		"dp_sub=%lld dp_fail=%lld dp_rel=%lld dp_ok=%lld dp_err=%lld "
 		"wmi_sub=%lld wmi_ok=%lld wmi_err=%lld\n",
-		cupid_mon_inject_legacy ? "legacy" : "dp_exc",
+		cupid_mon_inject_legacy ? "legacy" :
+			(cupid_mon_inject_dp ? "dp_exc" : "rx_only"),
 		cupid_mon_inject_legacy ? 1 : 0,
 		cupid_mon_inject_rate ? 1 : 0,
+		cupid_mon_inject_dp ? 1 : 0,
 		READ_ONCE(g_cupid_mon.created),
 		READ_ONCE(g_cupid_mon.vdev_id),
 		READ_ONCE(g_cupid_mon.owner_mon_vdev_id),
@@ -1340,6 +1363,8 @@ static int cupid_mon_stats_get(char *buf, const struct kernel_param *kp)
 		atomic64_read(&g_cupid_mon.dp_submitted),
 		atomic64_read(&g_cupid_mon.dp_failed),
 		atomic64_read(&g_cupid_mon.dp_released),
+		atomic64_read(&g_cupid_mon.dp_rel_ok),
+		atomic64_read(&g_cupid_mon.dp_rel_err),
 		atomic64_read(&g_cupid_mon.wmi_submitted),
 		atomic64_read(&g_cupid_mon.wmi_ok),
 		atomic64_read(&g_cupid_mon.wmi_err));
@@ -1350,14 +1375,7 @@ static const struct kernel_param_ops cupid_mon_stats_ops = {
 };
 module_param_cb(mon_stats, &cupid_mon_stats_ops, NULL, 0444);
 
-void cupid_mon_dp_release_notify(uint8_t comp_status);
-void cupid_mon_dp_release_notify(uint8_t comp_status)
-{
-	(void)comp_status;
-	atomic64_inc(&g_cupid_mon.dp_released);
-}
-
-/* cupid v41: called by the HDD direct DP exception injection path
+/* cupid v42: called by the HDD direct DP exception injection path
  * (cupid_mon_xmit_dp_exc) so mon_stats covers the default route too. */
 void cupid_mon_dp_submit_notify(int ok);
 void cupid_mon_dp_submit_notify(int ok)
@@ -1366,6 +1384,21 @@ void cupid_mon_dp_submit_notify(int ok)
 		atomic64_inc(&g_cupid_mon.dp_submitted);
 	else
 		atomic64_inc(&g_cupid_mon.dp_failed);
+}
+
+void cupid_mon_dp_release_notify(uint8_t comp_status);
+void cupid_mon_dp_release_notify(uint8_t comp_status)
+{
+	atomic64_inc(&g_cupid_mon.dp_released);
+	/* cupid v42: split completion status. dp_rel==ok+err only tells that
+	 * descriptors were reclaimed; dp_ok vs dp_err tells whether firmware
+	 * reports the frame was actually transmitted (status 0) or
+	 * rejected/failed. This is the key signal to tell "TX works" apart
+	 * from "TX completes with error" on the direct DP path. */
+	if (comp_status == 0)
+		atomic64_inc(&g_cupid_mon.dp_rel_ok);
+	else
+		atomic64_inc(&g_cupid_mon.dp_rel_err);
 }
 
 static void cupid_mon_helper_destroy(tp_wma_handle wma)
