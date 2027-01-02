@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v46) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v47) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
 v46 = prewipe 时序修正（真机日志钉死卡死机制后的一次性修复）：
   - 真机 live-dmesg 铁证：所有卡死 = "PSOC_x VDEV_x: DELETE requested,
@@ -2055,7 +2055,8 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);"
     )
     tx_replace = (
-        "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
+        "\tif (!peer && iface && iface->vdev && mon_helper_enable &&\n"
+        "\t\t\t\t\t    cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
         "\t\t/* Debug/opt-in: hidden helper vdev path.\n"
         "\t\t * DISABLED by default (mon_helper_enable=false) because\n"
         "\t\t * WMI-level helper vdev creation can destabilize FW on this\n"
@@ -2141,7 +2142,8 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\tpeer = NULL;\n"
         "\t\t\twma_err_rl(\"mon_tx: MGMT_TXRX peer path vdev=%u freq=%u len=%u st=%d\",\n"
         "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen, status);\n"
-        "\t\t} else if (iface && iface->vdev) {\n"
+        "\t\t} else if (iface && iface->vdev &&\n"
+        "\t\t\t\t   cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
         "\t\t\tstruct wmi_mgmt_params wmi_p = {0};\n"
         "\t\t\tstruct cupid_mon_slot *slot;\n"
         "\t\t\tunsigned long flags;\n"
@@ -2238,6 +2240,22 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\t\twma_err_rl(\"mon_tx: WMI_FAIL(nopeer) st=%d mon_vdev=%u tx_vdev=%u freq=%u len=%u\",\n"
         "\t\t\t\t\t   status, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen);\n"
         "\t\t\t}\n"
+        "\t\t} else if (iface && iface->vdev) {\n"
+        "\t\t\t/* cupid v47: non-monitor mode (normal STA, con_mode=0) peerless\n"
+        "\t\t\t * mgmt TX (auth/probe etc) MUST use the native mgmt_txrx path.\n"
+        "\t\t\t * Our tagged WMI injection path bypasses mgmt_txrx completion\n"
+        "\t\t\t * bookkeeping and hangs normal association -> connection-time\n"
+        "\t\t\t * deadlock/SSR. Restore exact native behavior here so normal\n"
+        "\t\t\t * WiFi mode is bit-identical to the stock driver. */\n"
+        "\t\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
+        "\t\t\t\t\t\t\t      wma_handle->mac_context,\n"
+        "\t\t\t\t\t\t\t      (qdf_nbuf_t)tx_frame,\n"
+        "\t\t\t\t\t\t\t      NULL,\n"
+        "\t\t\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
+        "\t\t\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
+        "\t\t\t\t\t\t\t      &mgmt_param);\n"
+        "\t\t\twma_err_rl(\"mon_tx: NATIVE peerless mgmt tx vdev=%u len=%u st=%d\",\n"
+        "\t\t\t\t   vdev_id, frmLen, status);\n"
         "\t\t} else {\n"
         "\t\t\tstatus = QDF_STATUS_E_INVAL;\n"
         "\t\t\twma_err_rl(\"mon_tx: no vdev for monitor mgmt tx (vdev=%u)\", vdev_id);\n"
@@ -2656,7 +2674,8 @@ else:
             "\t}"
         )
         new_tx = (
-            "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
+            "\tif (!peer && iface && iface->vdev && mon_helper_enable &&\n"
+            "\t\t\t\t\t    cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
             "\t\t/* Monitor inject via hidden AP helper (DP/WMI). */\n"
             "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
             "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
@@ -2669,7 +2688,8 @@ else:
             "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
             "\t\t\tdownld_comp_required = false;\n"
             "\t\t}\n"
-            "\t} else if (!peer && iface && iface->vdev && mon_direct_dp) {\n"
+            "\t} else if (!peer && iface && iface->vdev && mon_direct_dp &&\n"
+            "\t\t\t\t       cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
             "\t\t/* Helper off: DP-direct TX on the monitor vdev itself\n"
             "\t\t * (POCO-style). Avoids helper-vdev setup and avoids the\n"
             "\t\t * old desc-id-0 mgmt-send path.\n"
