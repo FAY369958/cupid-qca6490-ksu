@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v66) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v67) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
 v46 = prewipe 时序修正（真机日志钉死卡死机制后的一次性修复）：
   - 真机 live-dmesg 铁证：所有卡死 = "PSOC_x VDEV_x: DELETE requested,
@@ -433,24 +433,6 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	hdd_err_rl("cupid_inject: hidden STA vdev ready vdev_id=%u mac=" QDF_MAC_ADDR_FMT,
 		   inj->vdev_id, QDF_MAC_ADDR_REF(mac));
 
-	/* cupid v66: hide the netdev from the framework. Root cause of the
-	 * rsp_timer deadlock (bugreport #66): MIUI wifi service /
-	 * wpa_supplicant "clean up" the strange STA iface ~0.2s after its
-	 * netdev appears, issuing SME vdev delete behind our back ->
-	 * vdev-mgr rsp timer assert -> dead WiFi, UI freeze.
-	 *
-	 * Unregister the netdev right after creation and clear
-	 * NET_DEVICE_REGISTERED so the standard close path skips
-	 * unregister entirely (hdd_unregister_interface guards with this
-	 * bit) -> kernel-legal teardown AND framework-invisible. The TX
-	 * path uses adapter->vdev_id directly; lifecycle is ours alone.
-	 */
-	if (inj && inj->dev && inj->dev->reg_state == NETREG_REGISTERED) {
-		unregister_netdev(inj->dev);
-		clear_bit(NET_DEVICE_REGISTERED, &inj->event_flags);
-		hdd_err_rl("cupid_inject: netdev hidden (unregistered); "
-			   "lifecycle now controlled solely by cupid hooks");
-	}
 	return 0;
 	}
 }
