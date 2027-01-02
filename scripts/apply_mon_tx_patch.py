@@ -1,6 +1,15 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v45) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v46) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+
+v46 = prewipe 时序修正（真机日志钉死卡死机制后的一次性修复）：
+  - 真机 live-dmesg 铁证：所有卡死 = "PSOC_x VDEV_x: DELETE requested,
+    waiting for STOP response" -> QDF rsp_timer 超时 -> SSR。v45 的
+    prewipe 仅等 50ms，FW 的 STOP 状态机来不及完成，后续 DELETE 就
+    发出去了。
+  - v46 将 prewipe 等待改为 STOP 后 300ms + DOWN 后 300ms，确保 SME
+    的 WMI_VDEV_DELETE 发出前 FW 已结束 STOP/状态清理，response 可
+    按时返回，不再触发 rsp_timer。
 
 v45 = 根治退出卡死（保留 cupidinj0 注入路线）：
   - 真相链：v39 的"con_mode 恢复前销毁 cupidinj0"钩子 anchor 从未匹配
@@ -1625,9 +1634,15 @@ void cupid_mon_helper_prewipe(uint8_t vdev_id)
 	 * subsequent delete gets confirmed. Fire-and-forget; FW rejects for
 	 * states it dislikes are expected and harmless. */
 	wmi_unified_vdev_stop_send(wma->wmi_handle, vdev_id);
-	msleep(50);
+	/* cupid v46: v45 used 50ms which was far too short - live-dmesg
+	 * evidence shows the FW rsp_timer fires ("DELETE requested, waiting
+	 * for STOP response") when DELETE outruns the STOP state machine.
+	 * Give firmware real time to finish STOP before DOWN and before the
+	 * SME-issued DELETE follows. */
+	msleep(300);
 	wmi_unified_vdev_down_send(wma->wmi_handle, vdev_id);
-	wma_err("mon_helper: prewipe vdev=%u stop+down sent", vdev_id);
+	msleep(300);
+	wma_err("mon_helper: prewipe vdev=%u stop+down done (300ms waits)", vdev_id);
 }
 
 static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
