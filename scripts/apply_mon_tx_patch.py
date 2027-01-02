@@ -1,66 +1,13 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v67) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v40) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
-v46 = prewipe 时序修正（真机日志钉死卡死机制后的一次性修复）：
-  - 真机 live-dmesg 铁证：所有卡死 = "PSOC_x VDEV_x: DELETE requested,
-    waiting for STOP response" -> QDF rsp_timer 超时 -> SSR。v45 的
-    prewipe 仅等 50ms，FW 的 STOP 状态机来不及完成，后续 DELETE 就
-    发出去了。
-  - v46 将 prewipe 等待改为 STOP 后 300ms + DOWN 后 300ms，确保 SME
-    的 WMI_VDEV_DELETE 发出前 FW 已结束 STOP/状态清理，response 可
-    按时返回，不再触发 rsp_timer。
-
-v45 = 根治退出卡死（保留 cupidinj0 注入路线）：
-  - 真相链：v39 的"con_mode 恢复前销毁 cupidinj0"钩子 anchor 从未匹配
-    （编译进去但从未被调用 -> cupidinj0 恒为 orphan -> FW 侧 vdev delete
-    超时/assert -> 卡死重启）；v40 修好 anchor 的本地匹配但 CI pinned 树
-    仍不匹配；v41-v44 干脆删掉了钩子。也就是说销毁逻辑从未真正生效过。
-  - v45 恢复销毁钩子并加三级 anchor fallback（R1 精确 / R2 宽松 /
-    R3 cleanup_scan_queue+stop_all 相邻结构），任一命中即接线。
-  - 新增 FW prewipe：销毁前直接给 FW 发 VDEV_STOP + VDEV_DOWN（v39/v40
-    的销毁缺这一步），让 SME 后续的 WMI_VDEV_DELETE 能被 FW 确认，
-    而不是 13s 超时后 SSR。分步计时日志保留，卡在哪一步一目了然。
-
-v44 = 方向纠正（真机结论：直连 DP 路线伴随退出卡死/联网卡死/bootloop，不采用）：
-  - mon_inject_legacy 默认 TRUE：恢复 build-38/39 已验证的 cupidinj0 +
-    WMI 注入路线（抓包/注入/扫描全部正常，TX 成功率 96%）。
-  - mon_inject_dp 默认 FALSE：直连 DP exception 路线降级为实验参数。
-  - 退出卡死为 cupidinj0 固有 FW 层遗留问题（build-38/39 相同）：退出监听/
-    con_mode 恢复前请先 `echo 0 > mon_inject_legacy` 并确认 hdd_stop 的
-    WARNING 不再出现；根治方案为后续 self-peer（monitor vdev 上
-    WMI self peer，无独立 FW vdev，退出零清理），待验证。
-
-v43 = v42 + 全面自查修复：
-  1. mon_open 时 objmgr vdev 尚未 attach（dmesg 实证 vdev_id=255）：
-     carrier_on/TX 队列启动改为无条件执行（netdev 层状态，不依赖 vdev_id）；
-     raw_encap/flow_pool_map 在首帧 TX 时 lazy 补做（幂等）——修复 v40 以来
-     这两个 vdev 参数操作实际作用在无效 vdev_id 上的缺陷。
-  2. DP_TX completion status != 0 时 rate-limited 打日志，dmesg 可直接观察
-     FW 拒绝注入帧的证据（配合 mon_stats 的 dp_ok/dp_err）。
-  3. hdd_stop 钩子检测 cupidinj0 残留并告警：legacy 会话退出前忘关
-     mon_inject_legacy 时，提示 con_mode 切换的 vdev delete 卡死风险。
-
-v42 = v41 + 真机反馈加固（QCA6490 真机数据显示 v41 直连 DP 路线 TX 链路通畅：
-dp_sub=2990 dp_fail=0 dp_rel=2990，但退出/切模式阶段仍出现卡死重启，根因未定）：
-  1. TX completion status 分离统计：dp_ok（status==0，FW 报告发送成功）与
-     dp_err（status!=0，FW 拒绝/失败）分开计数 —— 之前 dp_rel 只有总量，
-     无法区分“FW 真发了”还是“FW 收下但丢弃”。
-  2. 新增 mon_inject_dp 参数（默认 1）：置 0 = rx_only 纯抓包恢复模式
-     （monitor TX 直接丢弃，RX 抓包不受影响），用于隔离“monitor vdev 上
-     的 TX 是否是 FW 不稳定的诱因”，且不需要重新构建。
-  3. mon_stats route 显示三态：legacy / dp_exc / rx_only。
-
-默认路线不变：monitor vdev（con_mode=4 的 wlan0）直连 DP exception 发送
-（cdp_tx_send_exc + htt_cmn_pkt_type_raw + HTT ext2 元数据），不创建 cupidinj0：
-  - peer_id=CDP_INVALID_PEER(0xffff) -> TCL 按 vdev->htt_tcl_metadata
-    （VDEV_BASED、自身 vdev_id）路由，无需任何 peer。
-  - per-frame 可选速率/重传参数经扩展的 cdp_tx_exception_metadata 由
-    dp_tx_add_injection_metadata() 写入 HTT ext2；默认关闭（mon_inject_rate）。
-  - 旧 build-38 隐藏 cupidinj0 + WMI 路线保留，开关 mon_inject_legacy（默认 0）。
-    注意：legacy 会话结束后 cupidinj0 仍存在，con_mode 4->0 前必须
-    `echo 0 > mon_inject_legacy`；即便如此退出阶段仍可能触发历史上
-    sme_vdev_delete 超时问题（FW 侧清理），这是 legacy 固有风险。
+v40 = v39 + 修复 teardown 钩子从未生效的根因：
+  v39 的 hdd_stop_present_mode anchor 在 wakelock release 与
+  /* fallthrough */ 之间多了一个空行，而 cupid 实际源码里这两行紧挨，
+  精确匹配永远失败（CI WARN: anchor not found），钩子编译进 ko 但从未
+  被调用，cupidinj0 仍 orphan（等同 build-38）。
+  v40 改用容忍空白差异的正则插入，并给销毁钩子加分步计时日志。
 
 Pinned baseline (sources.json):
   - qcacld-3.0        @ ac312f8b
@@ -68,22 +15,19 @@ Pinned baseline (sources.json):
 
 Layers:
   1. wlan_hdd_main.c: radiotap TX validation, vdev_id guard, pData=buf,
-                      carrier_on + tx_queues_started; v41/v42: monitor TX
-                      三级分流 —— legacy / dp_exc（cupid_mon_xmit_dp_exc）/
-                      rx_only；mon_inject_legacy、mon_inject_dp、
-                      mon_inject_rate 参数。
-  2. wma_data.c:      legacy 隐藏 helper vdev 引擎（仅 legacy 用，保持原样），
-                      cupid_mon_dp_submit_notify()；v42: release notify 按
-                      completion status 分离 dp_ok/dp_err，mon_stats 全量展示。
+                      carrier_on + tx_queues_started, AND safe teardown via
+                      cupid_mon_helper_stop() in hdd_stop() BEFORE vdev free.
+  2. wma_data.c:      workqueue-backed hidden WMI_VDEV_TYPE_AP helper vdev
+                      with htt_cmn_pkt_type_raw + self-peer + vdev_start +
+                      AUTH + 3-arg vdev_up, BOTH Pure DP (cdp_tx_send_exc) and
+                      WMI (wmi_mgmt_unified_cmd_send) paths, runtime toggles
+                      (mon_helper_enable, mon_direct_dp), and read-only
+                      mon_stats sysfs counter.
   3. wma_mgmt.c:      tagged desc_id (0xE000|seq) completion interception,
-                      DMA unmap + qdf_nbuf_free (zero leak)（legacy WMI 用）。
+                      DMA unmap + qdf_nbuf_free (zero leak).
   4. dp_tx.c:         allow non-DATA frames in dp_tx_prepare_raw() for raw
-                      injection, report completion count in
-                      dp_tx_desc_release() for DP_TX_DESC_FLAG_TO_FW frames;
-                      dp_tx_add_injection_metadata() 挂到 dp_tx_send_exception()
-                      的 is_tx_sniffer 分支（ext2 补填）。
-  4b. cdp_txrx_cmn_struct.h: cdp_tx_exception_metadata 尾部扩展
-                      chanfreq/preamble/mcs/nss/bw/gi/retries 字段。
+                      injection, and report completion count in
+                      dp_tx_desc_release() for DP_TX_DESC_FLAG_TO_FW frames.
   5. dp_main.c:       dp_monitor_poll_tx_completions() in dp_interrupt_timer()
                       (monitor/poll TX completion drain).
 """
@@ -97,7 +41,6 @@ wma_mgmt_path = hdd_path.parents[2] / "wma/src/wma_mgmt.c"
 cmn_dp_dir = hdd_path.parents[4] / "qca-wifi-host-cmn/dp/wifi3.0"
 dp_tx_path = cmn_dp_dir / "dp_tx.c"
 dp_main_path = cmn_dp_dir / "dp_main.c"
-cmn_struct_path = cmn_dp_dir.parent / "inc/cdp_txrx_cmn_struct.h"
 
 for p in (hdd_path, wma_data_path, wma_mgmt_path, dp_tx_path, dp_main_path):
     if not p.exists():
@@ -114,17 +57,12 @@ if "hdd_mon_hard_start_xmit" not in src:
 \t.ndo_stop = hdd_stop,
 \t.ndo_get_stats = hdd_get_stats,
 };"""
-    ops_replacement = """/* cupid v41: default injection = direct DP exception TX on the monitor
- * vdev itself (wlan0 in con_mode=4). Frames leave via TCL with
- * htt_cmn_pkt_type_raw + HTT ext2 metadata; firmware needs no peer and no
- * host-side hidden vdev, so stopping capture or restoring con_mode 4->0
- * cannot conflict with any injected context anymore.
+    ops_replacement = """/* cupid: hidden non-monitor injection vdev (ex18a-style).
+ * Monitor-type vdev mgmt TX can be accepted by driver but dropped by FW.
+ * Create a real STA adapter via HDD adapter path (NOT raw WMI hand-roll)
+ * and route monitor mgmt TX through it.
  *
- * The proven build-38 hidden cupidinj0 + WMI mgmt TX route is kept as a
- * debugging fallback behind mon_inject_legacy=1 (default OFF). Legacy-only
- * teardown risks (orphan vdev on mode switch) apply only when it is on.
- *
- * R2: creation is async (workqueue) so mon_open never blocks.
+ * R2: creation is async (workqueue) so mon_open never blocks. Default OFF.
  */
 static struct hdd_adapter *g_cupid_inject_adapter;
 static struct hdd_adapter *g_cupid_inject_mon_adapter;
@@ -136,8 +74,7 @@ static uint32_t g_cupid_inject_gen;
 static void cupid_mon_inject_work_fn(struct work_struct *work);
 static DECLARE_WORK(g_cupid_inject_work, cupid_mon_inject_work_fn);
 
-static int cupid_mon_inject_legacy_set(const char *val,
-				       const struct kernel_param *kp)
+static int cupid_mon_inject_enable_set(const char *val, const struct kernel_param *kp)
 {
 	bool enabled;
 	int ret;
@@ -145,7 +82,7 @@ static int cupid_mon_inject_legacy_set(const char *val,
 	ret = kstrtobool(val, &enabled);
 	if (ret)
 		return ret;
-	cupid_mon_inject_legacy = enabled;
+	cupid_mon_inject_enable = enabled;
 	if (enabled) {
 		struct hdd_adapter *mon;
 
@@ -154,45 +91,29 @@ static int cupid_mon_inject_legacy_set(const char *val,
 		g_cupid_inject_want = true;
 		mutex_unlock(&g_cupid_inject_lock);
 		if (mon) {
-			hdd_err_rl("cupid_inject: legacy enabled, scheduling async create mon_vdev=%u",
+			hdd_err_rl("cupid_inject: param enabled, scheduling async create mon_vdev=%u",
 				   mon->vdev_id);
 			schedule_work(&g_cupid_inject_work);
 		} else {
-			hdd_err_rl("cupid_inject: legacy enabled, will create when monitor opens");
+			hdd_err_rl("cupid_inject: param enabled, will create when monitor opens");
 		}
 	} else {
 		cupid_mon_clear_inject_adapter();
-		hdd_err_rl("cupid_inject: legacy disabled, routing cleared");
+		hdd_err_rl("cupid_inject: param disabled, routing cleared");
 	}
 	return 0;
 }
 
-static const struct kernel_param_ops cupid_mon_inject_legacy_ops = {
-	.set = cupid_mon_inject_legacy_set,
+static const struct kernel_param_ops cupid_mon_inject_enable_ops = {
+	.set = cupid_mon_inject_enable_set,
 	.get = param_get_bool,
 };
 
-module_param_cb(mon_inject_legacy, &cupid_mon_inject_legacy_ops,
-		&cupid_mon_inject_legacy, 0644);
-MODULE_PARM_DESC(mon_inject_legacy,
-		 "1=hidden cupidinj0 STA + WMI mgmt TX route (v44 DEFAULT, "
-		 "proven capture+inject). 0=direct DP exception TX on the monitor "
-		 "vdev (experimental). Disable (echo 0) before con_mode switch when "
-		 "legacy was used.");
-
-module_param_named(mon_inject_dp, cupid_mon_inject_dp, bool, 0644);
-MODULE_PARM_DESC(mon_inject_dp,
-		 "EXPERIMENTAL direct DP exception TX on the monitor vdev "
-		 "(0=DEFAULT/OFF; legacy route is used instead). Set 1 only for "
-		 "debugging the direct-DP experiment - real-device testing showed "
-		 "instability with this route active.");
-
-module_param_named(mon_inject_rate, cupid_mon_inject_rate, bool, 0644);
-MODULE_PARM_DESC(mon_inject_rate,
-		 "Apply radiotap rate/MCS + single-shot retry overrides on the "
-		 "direct DP injection path (0=firmware default rate, default; "
-		 "1=per-frame overrides, flip on only after the basic path is "
-		 "proven).");
+module_param_cb(mon_inject_enable, &cupid_mon_inject_enable_ops,
+		&cupid_mon_inject_enable, 0644);
+MODULE_PARM_DESC(mon_inject_enable,
+		 "Create hidden STA inject vdev for monitor mgmt TX (1=on default, 0=off). "
+		 "Auto-schedules async create when monitor opens; disable only for debug.");
 
 static uint8_t cupid_mon_get_inject_vdev_id(void)
 {
@@ -279,18 +200,6 @@ static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *
 		   inj->vdev_id,
 		   test_bit(DEVICE_IFACE_OPENED, &inj->event_flags) ? 1 : 0,
 		   test_bit(SME_SESSION_OPENED, &inj->event_flags) ? 1 : 0);
-	/* cupid v45: firmware prewipe - put the hidden STA vdev into idle
-	 * BEFORE the SME teardown, so the WMI_VDEV_DELETE issued by SME gets
-	 * confirmed instead of timing out (~13s) and triggering SSR.
-	 */
-	{
-		extern void cupid_mon_helper_prewipe(uint8_t vdev_id);
-
-		cupid_mon_helper_prewipe(inj->vdev_id);
-		/* v65: FW needs real time to finish the STOP/DOWN state machines
-		 * before SME issues VDEV_DELETE (rsp_timer timeout = SSR). */
-		msleep(500);
-	}
 	hdd_stop_adapter(hdd_ctx, inj);
 	hdd_err_rl("cupid_inject: destroy stop_adapter done vdev=%u took=%ums",
 		   inj->vdev_id, jiffies_to_msecs(jiffies - t0));
@@ -304,7 +213,7 @@ static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *
 
 static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter)
 {
-	if (!cupid_mon_inject_legacy || !mon_adapter)
+	if (!cupid_mon_inject_enable || !mon_adapter)
 		return;
 	mutex_lock(&g_cupid_inject_lock);
 	g_cupid_inject_mon_adapter = mon_adapter;
@@ -327,7 +236,7 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	bool have_mon_mac = false;
 	int ret;
 
-	if (!cupid_mon_inject_legacy)
+	if (!cupid_mon_inject_enable)
 		return -EOPNOTSUPP;
 	if (!mon_adapter)
 		return -EINVAL;
@@ -336,7 +245,7 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	 * Do not dereference mon_adapter before confirming it is still current.
 	 */
 	mutex_lock(&g_cupid_inject_lock);
-	if (!g_cupid_inject_want || !cupid_mon_inject_legacy ||
+	if (!g_cupid_inject_want || !cupid_mon_inject_enable ||
 	    !g_cupid_inject_mon_adapter || g_cupid_inject_mon_adapter != mon_adapter) {
 		mutex_unlock(&g_cupid_inject_lock);
 		return -EAGAIN;
@@ -413,7 +322,7 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	}
 
 	mutex_lock(&g_cupid_inject_lock);
-	if (!g_cupid_inject_want || !cupid_mon_inject_legacy ||
+	if (!g_cupid_inject_want || !cupid_mon_inject_enable ||
 	    g_cupid_inject_mon_adapter != mon_adapter ||
 	    g_cupid_inject_gen != __gen) {
 		/* Monitor went down / mode changed while we were creating.
@@ -432,7 +341,6 @@ static int cupid_mon_ensure_inject_vdev(struct hdd_adapter *mon_adapter)
 	mutex_unlock(&g_cupid_inject_lock);
 	hdd_err_rl("cupid_inject: hidden STA vdev ready vdev_id=%u mac=" QDF_MAC_ADDR_FMT,
 		   inj->vdev_id, QDF_MAC_ADDR_REF(mac));
-
 	return 0;
 	}
 }
@@ -442,7 +350,7 @@ static void cupid_mon_inject_work_fn(struct work_struct *work)
 	struct hdd_adapter *mon;
 	int ret;
 
-	if (!cupid_mon_inject_legacy)
+	if (!cupid_mon_inject_enable)
 		return;
 	mutex_lock(&g_cupid_inject_lock);
 	mon = g_cupid_inject_mon_adapter;
@@ -461,57 +369,6 @@ static void cupid_mon_inject_work_fn(struct work_struct *work)
 		   ret, cupid_mon_get_inject_vdev_id(),
 		   READ_ONCE(g_cupid_inject_want) ? 1 : 0);
 }
-
-/* cupid v41: decode radiotap TX hints for the direct DP injection path.
- * Everything decoded here is optional; missing fields leave the ext2
- * override bits clear so firmware falls back to vdev context / rate
- * adaptation. Uses the kernel radiotap iterator for spec-correct
- * alignment handling (incl. extended present bitmaps).
- */
-static __maybe_unused void cupid_mon_rtap_parse(const uint8_t *rt, uint16_t rt_len,
-				 uint32_t *rt_freq, uint8_t *rate_500k,
-				 uint8_t *mcs_idx, bool *has_rate,
-				 bool *has_mcs)
-{
-	struct ieee80211_radiotap_iterator it;
-	int ret;
-
-	ret = ieee80211_radiotap_iterator_init(&it,
-			(struct ieee80211_radiotap_header *)rt,
-			rt_len, NULL);
-	while (!ret) {
-		ret = ieee80211_radiotap_iterator_next(&it);
-		if (ret)
-			break;
-		switch (it.this_arg_index) {
-		case IEEE80211_RADIOTAP_RATE:
-			*rate_500k = *it.this_arg;
-			*has_rate = true;
-			break;
-		case IEEE80211_RADIOTAP_CHANNEL:
-			*rt_freq = it.this_arg[0] | (it.this_arg[1] << 8);
-			break;
-		case IEEE80211_RADIOTAP_MCS:
-			*mcs_idx = it.this_arg[2];
-			*has_mcs = true;
-			break;
-		default:
-			break;
-		}
-	}
-}
-
-/* cupid v41: direct DP exception injection on the monitor vdev itself.
- * Strip radiotap and hand the raw 802.11 frame to the TCL exception path:
- *   - peer_id=CDP_INVALID_PEER -> TCL routes via vdev->htt_tcl_metadata
- *     (VDEV_BASED, own vdev_id), no peer needed.
- *   - tx_encap_type=htt_cmn_pkt_type_raw + sec_type=CDP_INVALID_SEC_TYPE.
- *   - is_tx_sniffer=1 -> DP adds standalone/host-opaque ext2 metadata and
- *     marks the desc TO_FW; dp_tx_add_injection_metadata() layers optional
- *     per-frame TX params on top of that same ext2 metadata.
- * On success DP owns the skb (freed at TX completion); on failure the skb
- * is returned and freed here. Always consumes skb.
- */
 static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 					      struct net_device *net_dev)
 {
@@ -563,27 +420,6 @@ static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 		return NETDEV_TX_OK;
 	}
 
-	/* cupid v41/v42 route selection (MUST run before the skb is copied and
-	 * freed below; the direct DP path needs the skb itself):
-	 * legacy=1  -> hidden cupidinj0 STA + WMI mgmt TX (build-38 route).
-	 * legacy=0, dp=1 (default) -> direct DP exception TX on the monitor
-	 *                             vdev itself - no hidden vdev, nothing to
-	 *                             tear down on stop/mode restore.
-	 * legacy=0, dp=0 -> capture-only recovery mode: drop TX, RX keeps
-	 *                   working (used to isolate FW instability).
-	 */
-	if (adapter->device_mode == QDF_MONITOR_MODE &&
-	    !cupid_mon_inject_legacy) {
-		/* cupid v65: direct-DP route removed entirely (normal-mode FW
-		 * RDDM on connect made every shared-DP patch a liability).
-		 * Non-legacy monitor TX is dropped; capture keeps working. */
-		kfree_skb(skb);
-		return NETDEV_TX_OK;
-	}
-
-	hdd_err_rl("mon_tx: legacy route (cupidinj0) mon_vdev=%u len=%u rtap=%u",
-		   adapter->vdev_id, frm_len, rtap_len);
-
 	wma_ctx = __cds_get_context(QDF_MODULE_ID_WMA, __func__);
 	if (!wma_ctx) {
 		kfree_skb(skb);
@@ -599,11 +435,13 @@ static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 	qdf_mem_copy(buf, frame_ptr, frm_len);
 	kfree_skb(skb);
 
-	/* cupid v41: legacy-only route (mon_inject_legacy=1): hidden cupidinj0
-	 * STA + WMI mgmt TX. The default direct DP path already returned
-	 * above, before this skb copy. Pass monitor vdev_id to wma_tx_packet
-	 * so WMA keeps monitor chanfreq/context; WMA routes peerless mgmt TX
-	 * to inject vdev via g_cupid_inject_tx_vdev global.
+	/* ex18a: prefer hidden non-monitor STA inject vdev.
+	 * Creation is in mon_open (process context), not TX path.
+	 * Keep monitor vdev as fallback for debug/old behavior.
+	 *
+	 * Pass monitor vdev_id to wma_tx_packet so WMA keeps monitor
+	 * chanfreq/context; WMA routes peerless mgmt TX to inject vdev
+	 * via g_cupid_inject_tx_vdev global.
 	 */
 	tx_vdev_id = adapter->vdev_id;
 	if (adapter->device_mode == QDF_MONITOR_MODE) {
@@ -663,51 +501,35 @@ else:
 # ex18a: forward decls for inject-vdev helpers (defs emitted near mon ops).
 
 
-# Upgrade: old decl block may miss cupid_mon_inject_legacy forward decl.
+# Upgrade: old decl block may miss cupid_mon_inject_enable forward decl.
 # Upgrade: existing source may have decl without default-true initializer or duplicate decl.
 if "/* cupid ex18a forward decls" in src:
     _decl_block = src.split("/* cupid ex18a forward decls",1)[1].split("struct hdd_adapter *hdd_open_adapter")[0]
-    if "static bool cupid_mon_inject_legacy = true;" not in _decl_block:
-        if "static bool cupid_mon_inject_legacy;" in _decl_block:
+    if "static bool cupid_mon_inject_enable = true;" not in _decl_block:
+        if "static bool cupid_mon_inject_enable;" in _decl_block:
             src = src.replace(
-                "static bool cupid_mon_inject_legacy;",
-                "static bool cupid_mon_inject_legacy = true;",
+                "static bool cupid_mon_inject_enable;",
+                "static bool cupid_mon_inject_enable = true;",
                 1)
-            print("OK: upgraded cupid_mon_inject_legacy default to true")
+            print("OK: upgraded cupid_mon_inject_enable default to true")
         else:
             src = src.replace(
                 "/* cupid ex18a forward decls (defs placed near mon ops) */\n",
                 "/* cupid ex18a forward decls (defs placed near mon ops) */\n"
-                "static bool cupid_mon_inject_legacy = true;\n",
+                "static bool cupid_mon_inject_enable = true;\n",
                 1)
-            print("OK: added missing cupid_mon_inject_legacy forward decl")
+            print("OK: added missing cupid_mon_inject_enable forward decl")
     # dedupe accidental duplicate decl line
-    dup = "static bool cupid_mon_inject_legacy = true;\nstatic bool cupid_mon_inject_legacy = true;\n"
+    dup = "static bool cupid_mon_inject_enable = true;\nstatic bool cupid_mon_inject_enable = true;\n"
     if dup in src:
-        src = src.replace(dup, "static bool cupid_mon_inject_legacy = true;\n", 1)
-        print("OK: deduped cupid_mon_inject_legacy decl")
+        src = src.replace(dup, "static bool cupid_mon_inject_enable = true;\n", 1)
+        print("OK: deduped cupid_mon_inject_enable decl")
 # Ensure workqueue include present for async inject.
 if "#include <linux/workqueue.h>" not in src:
     inc_anchor = '#include <linux/etherdevice.h>'
     if inc_anchor in src:
         src = src.replace(inc_anchor, inc_anchor + '\n#include <linux/workqueue.h>', 1)
         print("OK: added linux/workqueue.h include to wlan_hdd_main.c")
-
-# cupid v41: kernel radiotap iterator + cdp exception TX APIs for the
-# direct DP injection path (cdp_tx_send_exc/cdp_soc_set_param live in
-# cdp_txrx_cmn.h; DP_SOC_PARAM_MSDU_EXCEPTION_DESC comes with it).
-if "#include <net/ieee80211_radiotap.h>" not in src:
-    inc_anchor = '#include <linux/etherdevice.h>'
-    if inc_anchor in src:
-        src = src.replace(
-            inc_anchor,
-            inc_anchor + '\n#include <net/ieee80211_radiotap.h>\n'
-            '#include <asm/unaligned.h>\n'
-            '#include "cdp_txrx_cmn.h"',
-            1)
-        print("OK: added radiotap/unaligned/cdp_txrx_cmn includes to wlan_hdd_main.c")
-    else:
-        print("WARN: etherdevice include anchor missing; radiotap includes not added")
 
 # Upgrade: old decl block may miss cupid_mon_schedule_inject forward decl.
 if "/* cupid ex18a forward decls" in src and "static void cupid_mon_schedule_inject(struct hdd_adapter *mon_adapter);" not in src.split("/* cupid ex18a forward decls",1)[1].split("static uint8_t cupid_mon_get_inject_vdev_id")[0]:
@@ -731,7 +553,7 @@ if "/* cupid ex18a forward decls" in src and "struct hdd_adapter *hdd_open_adapt
         "\t\t\t\t     struct hdd_adapter_create_param *params);\n",
         1)
     print("OK: added missing hdd_open_adapter forward decl to cupid inject decls")
-if "/* cupid v41 forward decls" not in src:
+if "/* cupid ex18a forward decls" not in src:
     # Ensure mutex/workqueue APIs are available.
     for inc in ['#include <linux/mutex.h>', '#include <linux/workqueue.h>']:
         if inc not in src:
@@ -747,10 +569,8 @@ if "/* cupid v41 forward decls" not in src:
                 else:
                     print(f"WARN: could not add {inc} include to wlan_hdd_main.c")
     decl_anchor = "static int __hdd_mon_open(struct net_device *dev)"
-    decls = """/* cupid v41/v42 forward decls (defs placed near mon ops) */
-bool cupid_mon_inject_legacy = true;  /* cupid v44: default = proven cupidinj0 route */
-bool cupid_mon_inject_dp = false;     /* cupid v44: direct-DP route is experimental */
-bool cupid_mon_inject_rate = false;
+    decls = """/* cupid ex18a forward decls (defs placed near mon ops) */
+static bool cupid_mon_inject_enable = true;
 struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 				     uint8_t session_type,
 				     const char *iface_name,
@@ -786,29 +606,19 @@ else:
 if "mon_tx: carrier_on" not in src:
     old_open = """\t\thdd_err("hdd_wlan_start_modules() successful !");"""
     new_open = """		hdd_err("hdd_wlan_start_modules() successful !");
-		/* cupid v43: monitor up. Default route = direct DP exception TX on
-		 * this monitor vdev (no hidden vdev). Legacy cupidinj0 only when
-		 * mon_inject_legacy=1.
+		/* ex18a: prepare hidden non-monitor STA vdev for mgmt injection.
+		 * Process context only. Default OFF (can hang on some FW).
+		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
 		cupid_mon_record_adapter(adapter);
-		if (cupid_mon_inject_legacy) {
+		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
-			hdd_err_rl("cupid_inject: legacy enabled, async create scheduled mon_vdev=%u",
+			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_enable=1) mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: legacy off (route=%s) mon_vdev=%u",
-				   cupid_mon_inject_dp ? "dp_exc" : "rx_only",
+			hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=0) mon_vdev=%u; write mon_inject_enable=1 to schedule",
 				   adapter->vdev_id);
 		}
-		/* cupid v43: carrier/queues are netdev-level state and MUST NOT be
-		 * gated on vdev_id - at mon_open time the objmgr vdev may not be
-		 * attached yet (vdev_id=0xFF), but the TX queues still need to be
-		 * started or raw-socket frames get dropped.
-		 */
-		netif_carrier_on(dev);
-		netif_tx_start_all_queues(dev);
-		hdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
-			adapter->vdev_id, adapter->device_mode);
 		if (adapter->vdev_id != 0xFF) {
 \t\t\tvoid *soc = cds_get_context(QDF_MODULE_ID_SOC);
 \t\t\tcdp_config_param_type vdev_param = {0};
@@ -827,14 +637,18 @@ if "mon_tx: carrier_on" not in src:
 \t\t\t */
 \t\t\tif (soc) {
 \t\t\t\tQDF_STATUS __map_st = cdp_flow_pool_map(soc,
-\t\t\t\t\t\tOL_TXRX_PDEV_ID, adapter->vdev_id);
+\t\t\t\t\tOL_TXRX_PDEV_ID, adapter->vdev_id);
 \t\t\t\thdd_err("mon_tx: flow_pool_map vdev=%u pdev=%u st=%d",
-\t\t\t\t\t\tadapter->vdev_id, (unsigned)OL_TXRX_PDEV_ID,
-\t\t\t\t\t\t__map_st);
+\t\t\t\t\tadapter->vdev_id, (unsigned)OL_TXRX_PDEV_ID,
+\t\t\t\t\t__map_st);
 \t\t\t}
+\t\t\tnetif_carrier_on(dev);
+\t\t\tnetif_tx_start_all_queues(dev);
+\t\t\thdd_err("mon_tx: carrier_on + tx_queues_started (vdev=%u mode=%d)",
+\t\t\t\tadapter->vdev_id, adapter->device_mode);
 \t\t} else {
-\t\t\thdd_err("mon_tx: vdev not attached yet (vdev=255), "
-\t\t\t\t"raw_encap/flow_pool deferred to first TX");
+\t\t\thdd_err("mon_tx: skip carrier_on (vdev=255 mode=%d)",
+\t\t\t\tadapter->device_mode);
 \t\t}"""
     assert src.count(old_open) == 1, "old_open mismatch in wlan_hdd_main.c"
     src = src.replace(old_open, new_open, 1)
@@ -848,12 +662,12 @@ elif "cupid_inject: ensure_inject_vdev" not in src:
 		 * Process context only. Default OFF (can hang on some FW).
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
-		if (cupid_mon_inject_legacy) {
+		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
 			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: disabled (mon_inject_legacy=0) mon_vdev=%u",
+			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
 				   adapter->vdev_id);
 		}
 		if (adapter->vdev_id != 0xFF) {"""
@@ -948,12 +762,12 @@ if ("mon_tx: carrier_on" in src and
 		 * Process context only. Default OFF (can hang on some FW).
 		 * Enable only after confirming FW accepts this vdev lifecycle.
 		 */
-		if (cupid_mon_inject_legacy) {
+		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
 			hdd_err_rl("cupid_inject: enabled, async create scheduled mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: disabled (mon_inject_legacy=0) mon_vdev=%u",
+			hdd_err_rl("cupid_inject: disabled (mon_inject_enable=0) mon_vdev=%u",
 				   adapter->vdev_id);
 		}
 		if (adapter->vdev_id != 0xFF) {"""
@@ -962,18 +776,18 @@ if ("mon_tx: carrier_on" in src and
         print("OK: upgraded existing __hdd_mon_open with ex18a inject ensure hook")
     elif "cupid_mon_schedule_inject(adapter);" in src and "auto-scheduled inject create" in src:
         print("OK: ex18a async inject hook already present in __hdd_mon_open")
-    elif "cupid_mon_record_adapter(adapter);" in src and "write mon_inject_legacy=1 to schedule" in src and "cupid_mon_schedule_inject(adapter);" not in src.split("static int __hdd_mon_open")[1].split("hdd_wlan_start_modules")[0]:
+    elif "cupid_mon_record_adapter(adapter);" in src and "write mon_inject_enable=1 to schedule" in src and "cupid_mon_schedule_inject(adapter);" not in src.split("static int __hdd_mon_open")[1].split("hdd_wlan_start_modules")[0]:
         # Upgrade: old hook only recorded adapter (default off manual). Add auto-schedule.
         old_manual = """		cupid_mon_record_adapter(adapter);
-		hdd_err_rl("cupid_inject: monitor up (mon_inject_legacy=%d) mon_vdev=%u; write mon_inject_legacy=1 to schedule",
-			   cupid_mon_inject_legacy ? 1 : 0, adapter->vdev_id);"""
+		hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+			   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
         new_auto = """		cupid_mon_record_adapter(adapter);
-		if (cupid_mon_inject_legacy) {
+		if (cupid_mon_inject_enable) {
 			cupid_mon_schedule_inject(adapter);
-			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_legacy=1) mon_vdev=%u",
+			hdd_err_rl("cupid_inject: monitor up, auto-scheduled inject create (mon_inject_enable=1) mon_vdev=%u",
 				   adapter->vdev_id);
 		} else {
-			hdd_err_rl("cupid_inject: monitor up (mon_inject_legacy=0) mon_vdev=%u; write mon_inject_legacy=1 to schedule",
+			hdd_err_rl("cupid_inject: monitor up (mon_inject_enable=0) mon_vdev=%u; write mon_inject_enable=1 to schedule",
 				   adapter->vdev_id);
 		}"""
         if old_manual in src:
@@ -991,11 +805,11 @@ if ("mon_tx: carrier_on" in src and
 broken = """\t\tmutex_lock(&g_cupid_inject_lock);
 \t\tg_cupid_inject_mon_adapter = adapter;
 \t\tmutex_unlock(&g_cupid_inject_lock);
-\t\thdd_err_rl("cupid_inject: monitor up (mon_inject_legacy=%d) mon_vdev=%u; write mon_inject_legacy=1 to schedule",
-\t\t\t   cupid_mon_inject_legacy ? 1 : 0, adapter->vdev_id);"""
+\t\thdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+\t\t\t   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
 fixed = """\t\tcupid_mon_record_adapter(adapter);
-\t\thdd_err_rl("cupid_inject: monitor up (mon_inject_legacy=%d) mon_vdev=%u; write mon_inject_legacy=1 to schedule",
-\t\t\t   cupid_mon_inject_legacy ? 1 : 0, adapter->vdev_id);"""
+\t\thdd_err_rl("cupid_inject: monitor up (mon_inject_enable=%d) mon_vdev=%u; write mon_inject_enable=1 to schedule",
+\t\t\t   cupid_mon_inject_enable ? 1 : 0, adapter->vdev_id);"""
 if broken in src and "cupid_mon_record_adapter(adapter);" not in src.split("static int __hdd_mon_open")[1][:1200]:
     src = src.replace(broken, fixed, 1)
     print("OK: upgraded broken mon_open direct-mutex to cupid_mon_record_adapter()")
@@ -1033,13 +847,6 @@ if "cupid_mon_helper_stop();" not in src:
         "\t\tif (__mon_adp && __mon_adp->device_mode == QDF_MONITOR_MODE) {\n"
         "\t\t\tcupid_mon_helper_stop();\n"
         "\t\t\tcupid_mon_clear_inject_adapter();\n"
-        "\t\t\t/* cupid v43: legacy inject STA may still be alive here; its\n"
-        "\t\t\t * FW vdev delete during con_mode switch can hang (historical\n"
-        "\t\t\t * SSR root cause). Warn loudly so it is not mistaken for a\n"
-        "\t\t\t * direct-DP-path failure. */\n"
-        "\t\t\tif (g_cupid_inject_tx_vdev != 0xFF)\n"
-        "\t\t\t\thdd_err_rl(\"cupid_inject: WARNING cupidinj0 vdev=%u still present; con_mode switch may hang - disable legacy before switching\",\n"
-        "\t\t\t\t\t   g_cupid_inject_tx_vdev);\n"
         "\t\t}\n"
         "\t}\n\n"
         + stop_anchor
@@ -1047,9 +854,7 @@ if "cupid_mon_helper_stop();" not in src:
     hdd_stop_sig = "static int hdd_stop(struct net_device *net_dev)"
     assert src.count(hdd_stop_sig) == 1, "hdd_stop_sig mismatch in wlan_hdd_main.c"
     src = src.replace(hdd_stop_sig,
-                      "extern void cupid_mon_helper_stop(void);\n"
-                      "extern uint8_t g_cupid_inject_tx_vdev;\n\n" + hdd_stop_sig, 1)
-
+                      "extern void cupid_mon_helper_stop(void);\n\n" + hdd_stop_sig, 1)
     assert src.count(stop_anchor) == 1, "stop_anchor mismatch in wlan_hdd_main.c"
     src = src.replace(stop_anchor, stop_replace, 1)
     print("OK: patched hdd_stop teardown hook in wlan_hdd_main.c")
@@ -1070,62 +875,41 @@ elif "cupid_mon_clear_inject_adapter();" not in src:
 
 
 # ---------------------------------------------------------------------------
-# cupid v45: hdd_stop_present_mode 销毁钩子已恢复（v39 首创、v40 修 anchor
-# 未在 CI 命中、v41-v44 删除）。三级 anchor fallback + FW prewipe，
-# 接线代码见下方 present-mode teardown 块。
+# cupid fix: destroy hidden inject STA vdev BEFORE stopping adapters on
+# con_mode 4->0 restore. hdd_stop_present_mode() -> hdd_stop_all_adapters()
+# -> hdd_stop_adapter() 走的是 hdd_stop_adapter_ext()，不经过 ndo_stop 的
+# hdd_stop() 钩子；hidden STA adapter 若残留为 orphan，FW 在 pdev 下电时
+# assert 导致整机重启。这里在 stop_all_adapters 之前显式销毁。
 # ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# cupid v45: destroy hidden inject STA vdev BEFORE hdd_stop_all_adapters on
-# con_mode 4->0 restore (present-mode teardown). v39 had this hook but its
-# anchor never matched (compiled, never called); v40 regex fixed local match
-# yet still WARNed on CI pinned tree; v41-v44 dropped the hook entirely, so
-# cupidinj0 always died as orphan -> FW vdev-delete hang / assert on restore.
-# Try three anchors in order; any hit wires the destroy call in:
-#   R1: exact v40 structure (case + Release wakelock + wake_lock_release)
-#   R2: tolerant wakelock match (field name / params may differ on pinned)
-#   R3: cleanup_scan_queue + stop_all adjacency inside present-mode
-# ---------------------------------------------------------------------------
-if "cupid_mon_destroy_inject_adapter(hdd_ctx);" not in src:
-    pm_ins_c = (
-        '\t\t/* cupid v45: destroy hidden STA inject vdev before mode switch; '
-        'avoids orphan cupidinj0 FW vdev-delete hang / assert on restore. */\n'
-        '\t\tcupid_mon_destroy_inject_adapter(hdd_ctx);\n\n'
-    )
-    pm_done = 0
-    pm_pat1 = re.compile(
-        r'(\tcase QDF_GLOBAL_MONITOR_MODE:\n'
-        r'\t\thdd_info\("Release wakelock for monitor mode!"\);\n'
-        r'\t\tqdf_wake_lock_release\(&hdd_ctx->monitor_mode_wakelock,\n'
-        r'[ \t]*WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE\);\n)'
-    )
-    src, pm_n1 = pm_pat1.subn('\\1\n' + pm_ins_c, src, count=1)
-    if pm_n1:
-        pm_done = 1
-    if not pm_done:
-        pm_pat2 = re.compile(
+if "Release wakelock for monitor mode!" in src:
+    # cupid v40 fix: v39 exact anchor carried an extra blank line between
+    # the wakelock release and /* fallthrough */ which does not exist in
+    # the real source, so it never matched and the destroy hook was
+    # compiled but never called (CI WARN: anchor not found). Use a
+    # whitespace-tolerant regex instead; guarded against double-insert.
+    if "cupid_mon_destroy_inject_adapter(hdd_ctx);" not in src:
+        pm_pat = re.compile(
             r'(\tcase QDF_GLOBAL_MONITOR_MODE:\n'
-            r'[^\n]*Release wakelock for monitor mode[^\n]*\n'
-            r'[^\n]*qdf_wake_lock_release\(&hdd_ctx->monitor_mode_wakelock[^\n]*\n'
-            r'[ \t]*[^\n]*\n)'
+            r'\t\thdd_info\("Release wakelock for monitor mode!"\);\n'
+            r'\t\tqdf_wake_lock_release\(&hdd_ctx->monitor_mode_wakelock,\n'
+            r'[ \t]*WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE\);\n)'
         )
-        src, pm_n2 = pm_pat2.subn('\\1\n' + pm_ins_c, src, count=1)
-        if pm_n2:
-            pm_done = 1
-    if not pm_done:
-        pm_pat3 = re.compile(
-            r'([ \t]*wlan_cfg80211_cleanup_scan_queue\(hdd_ctx->pdev, NULL\);\n'
-            r'[ \t]*hdd_stop_all_adapters\(hdd_ctx\);\n)'
+        pm_ins = (
+            '\\1'
+            '\t\t/* cupid: destroy hidden STA inject vdev before mode switch; '
+            'avoids orphan cupidinj0 FW assert on con_mode restore. */\n'
+            '\t\tcupid_mon_destroy_inject_adapter(hdd_ctx);\n\n'
         )
-        src, pm_n3 = pm_pat3.subn(pm_ins_c + '\\1', src, count=1)
-        if pm_n3:
-            pm_done = 1
-    if pm_done:
-        print("OK: wired cupid_mon_destroy_inject_adapter into present-mode teardown")
+        src, pm_n = pm_pat.subn(pm_ins, src, count=1)
+        if pm_n:
+            print("OK: patched hdd_stop_present_mode to destroy inject STA vdev before mode switch")
+        else:
+            print("WARN: hdd_stop_present_mode anchor not found (structure changed); "
+                  "teardown hook will stay dead - inspect source around 'Release wakelock'")
     else:
-        print("WARN: present-mode teardown anchors not found; destroy hook stays unwired")
+        print("INFO: hdd_stop_present_mode inject teardown already present")
 else:
-    print("INFO: present-mode inject destroy already wired")
+    print("WARN: could not add hdd_stop_present_mode inject teardown (anchor missing)")
 
 # ex18a: best-effort SSR revival for hidden inject vdev.
 # hdd_start_all_adapters() restarts monitor adapters after SSR but not our
@@ -1176,7 +960,7 @@ if "cupid_inject: SSR revive" not in src:
 				 * schedule async recreate. Old adapter may leak (SSR path)
 				 * but avoids stale-vdev TX and avoids blocking.
 				 */
-				if (cupid_mon_inject_legacy) {
+				if (cupid_mon_inject_enable) {
 					cupid_mon_forget_inject_adapter();
 					cupid_mon_schedule_inject(adapter);
 					hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
@@ -1195,7 +979,7 @@ if "cupid_inject: SSR revive" not in src:
 			 * schedule async recreate. Old adapter may leak (SSR path)
 			 * but avoids stale-vdev TX and avoids blocking.
 			 */
-			if (cupid_mon_inject_legacy) {
+			if (cupid_mon_inject_enable) {
 				cupid_mon_forget_inject_adapter();
 				cupid_mon_schedule_inject(adapter);
 				hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
@@ -1224,7 +1008,7 @@ if "cupid_inject: SSR revive" not in src:
 			 * FW state is gone after SSR; forget stale host cache and
 			 * schedule async recreate. Old adapter may leak (SSR path).
 			 */
-			if (cupid_mon_inject_legacy) {
+			if (cupid_mon_inject_enable) {
 				cupid_mon_forget_inject_adapter();
 				cupid_mon_schedule_inject(adapter);
 				hdd_err_rl("cupid_inject: SSR revive scheduled mon_vdev=%u",
@@ -1322,8 +1106,6 @@ struct cupid_mon_helper_ctx {
 	atomic64_t dp_submitted;
 	atomic64_t dp_failed;
 	atomic64_t dp_released;
-	atomic64_t dp_rel_ok;   /* cupid v42: completion status==0 */
-	atomic64_t dp_rel_err;  /* cupid v42: completion status!=0 */
 	atomic64_t wmi_submitted;
 	atomic64_t wmi_ok;
 	atomic64_t wmi_err;
@@ -1333,22 +1115,10 @@ static struct cupid_mon_helper_ctx g_cupid_mon;
 
 static int cupid_mon_stats_get(char *buf, const struct kernel_param *kp)
 {
-	/* cupid v41/v42: HDD globals (same module) - show which TX route is
-	 * active for monitor frames. */
-	extern bool cupid_mon_inject_legacy;
-	extern bool cupid_mon_inject_rate;
-	extern bool cupid_mon_inject_dp;
-
 	return scnprintf(buf, PAGE_SIZE,
-		"route=%s legacy=%u rate=%u dp=%u "
 		"ready=%u helper_vdev=%u mon_vdev=%u freq=%u stopping=%u "
-		"dp_sub=%lld dp_fail=%lld dp_rel=%lld dp_ok=%lld dp_err=%lld "
+		"dp_sub=%lld dp_fail=%lld dp_rel=%lld "
 		"wmi_sub=%lld wmi_ok=%lld wmi_err=%lld\n",
-		cupid_mon_inject_legacy ? "legacy" :
-			(cupid_mon_inject_dp ? "dp_exc" : "rx_only"),
-		cupid_mon_inject_legacy ? 1 : 0,
-		cupid_mon_inject_rate ? 1 : 0,
-		cupid_mon_inject_dp ? 1 : 0,
 		READ_ONCE(g_cupid_mon.created),
 		READ_ONCE(g_cupid_mon.vdev_id),
 		READ_ONCE(g_cupid_mon.owner_mon_vdev_id),
@@ -1357,8 +1127,6 @@ static int cupid_mon_stats_get(char *buf, const struct kernel_param *kp)
 		atomic64_read(&g_cupid_mon.dp_submitted),
 		atomic64_read(&g_cupid_mon.dp_failed),
 		atomic64_read(&g_cupid_mon.dp_released),
-		atomic64_read(&g_cupid_mon.dp_rel_ok),
-		atomic64_read(&g_cupid_mon.dp_rel_err),
 		atomic64_read(&g_cupid_mon.wmi_submitted),
 		atomic64_read(&g_cupid_mon.wmi_ok),
 		atomic64_read(&g_cupid_mon.wmi_err));
@@ -1369,32 +1137,11 @@ static const struct kernel_param_ops cupid_mon_stats_ops = {
 };
 module_param_cb(mon_stats, &cupid_mon_stats_ops, NULL, 0444);
 
-/* cupid v42: called by the HDD direct DP exception injection path
- * (cupid_mon_xmit_dp_exc) so mon_stats covers the default route too. */
-void cupid_mon_dp_submit_notify(int ok);
-void cupid_mon_dp_submit_notify(int ok)
-{
-	if (ok)
-		atomic64_inc(&g_cupid_mon.dp_submitted);
-	else
-		atomic64_inc(&g_cupid_mon.dp_failed);
-}
-
 void cupid_mon_dp_release_notify(uint8_t comp_status);
 void cupid_mon_dp_release_notify(uint8_t comp_status)
 {
+	(void)comp_status;
 	atomic64_inc(&g_cupid_mon.dp_released);
-	/* cupid v42: split completion status. dp_rel==ok+err only tells that
-	 * descriptors were reclaimed; dp_ok vs dp_err tells whether firmware
-	 * reports the frame was actually transmitted (status 0) or
-	 * rejected/failed. This is the key signal to tell "TX works" apart
-	 * from "TX completes with error" on the direct DP path. */
-	if (comp_status == 0) {
-		atomic64_inc(&g_cupid_mon.dp_rel_ok);
-	} else {
-		atomic64_inc(&g_cupid_mon.dp_rel_err);
-		wma_err_rl("mon_tx: DP_TX_ERR completion status=%u", comp_status);
-	}
 }
 
 static void cupid_mon_helper_destroy(tp_wma_handle wma)
@@ -1480,31 +1227,6 @@ void cupid_mon_helper_stop(void)
 	WRITE_ONCE(g_cupid_mon.stopping, false);
 	spin_unlock_irqrestore(&g_cupid_mon.lock, flags);
 	wma_err("mon_helper: STOP cleanup complete");
-}
-
-void cupid_mon_helper_prewipe(uint8_t vdev_id);
-void cupid_mon_helper_prewipe(uint8_t vdev_id)
-{
-	tp_wma_handle wma = cds_get_context(QDF_MODULE_ID_WMA);
-
-	if (!wma || !wma->wmi_handle || vdev_id == 0xFF)
-		return;
-	/* cupid v45: give firmware a head start on the hidden STA vdev
-	 * teardown. The SME-issued WMI_VDEV_DELETE during con_mode restore
-	 * times out (~13s) -> SSR on real devices. Sending VDEV_STOP (and a
-	 * best-effort VDEV_DOWN) directly puts the FW vdev into idle so the
-	 * subsequent delete gets confirmed. Fire-and-forget; FW rejects for
-	 * states it dislikes are expected and harmless. */
-	wmi_unified_vdev_stop_send(wma->wmi_handle, vdev_id);
-	/* cupid v46: v45 used 50ms which was far too short - live-dmesg
-	 * evidence shows the FW rsp_timer fires ("DELETE requested, waiting
-	 * for STOP response") when DELETE outruns the STOP state machine.
-	 * Give firmware real time to finish STOP before DOWN and before the
-	 * SME-issued DELETE follows. */
-	msleep(300);
-	wmi_unified_vdev_down_send(wma->wmi_handle, vdev_id);
-	msleep(300);
-	wma_err("mon_helper: prewipe vdev=%u stop+down done (300ms waits)", vdev_id);
 }
 
 static QDF_STATUS cupid_mon_helper_ensure(tp_wma_handle wma,
@@ -1917,8 +1639,7 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\twlan_objmgr_peer_release_ref(peer, WLAN_MGMT_NB_ID);"
     )
     tx_replace = (
-        "\tif (!peer && iface && iface->vdev && mon_helper_enable &&\n"
-        "\t\t\t\t\t    cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
+        "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
         "\t\t/* Debug/opt-in: hidden helper vdev path.\n"
         "\t\t * DISABLED by default (mon_helper_enable=false) because\n"
         "\t\t * WMI-level helper vdev creation can destabilize FW on this\n"
@@ -2004,8 +1725,7 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\tpeer = NULL;\n"
         "\t\t\twma_err_rl(\"mon_tx: MGMT_TXRX peer path vdev=%u freq=%u len=%u st=%d\",\n"
         "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen, status);\n"
-        "\t\t} else if (iface && iface->vdev &&\n"
-        "\t\t\t\t   cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
+        "\t\t} else if (iface && iface->vdev) {\n"
         "\t\t\tstruct wmi_mgmt_params wmi_p = {0};\n"
         "\t\t\tstruct cupid_mon_slot *slot;\n"
         "\t\t\tunsigned long flags;\n"
@@ -2026,7 +1746,7 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\t\t\ttx_vdev_id = __inj;\n"
         "\t\t\t\t\ttx_vdev = wma_handle->interfaces[__inj].vdev;\n"
         "\t\t\t\t} else {\n"
-        "\t\t\t\t\twma_err_rl(\"mon_tx: inject vdev not ready, fallback mon_vdev=%u freq=%u (enable mon_inject_legacy/default on and wait after monitor up)\",\n"
+        "\t\t\t\t\twma_err_rl(\"mon_tx: inject vdev not ready, fallback mon_vdev=%u freq=%u (enable mon_inject_enable/default on and wait after monitor up)\",\n"
         "\t\t\t\t\t\t   vdev_id, mgmt_param.chanfreq);\n"
         "\t\t\t\t}\n"
         "\t\t\t}\n"
@@ -2102,22 +1822,6 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
         "\t\t\t\twma_err_rl(\"mon_tx: WMI_FAIL(nopeer) st=%d mon_vdev=%u tx_vdev=%u freq=%u len=%u\",\n"
         "\t\t\t\t\t   status, vdev_id, tx_vdev_id, mgmt_param.chanfreq, frmLen);\n"
         "\t\t\t}\n"
-        "\t\t} else if (iface && iface->vdev) {\n"
-        "\t\t\t/* cupid v47: non-monitor mode (normal STA, con_mode=0) peerless\n"
-        "\t\t\t * mgmt TX (auth/probe etc) MUST use the native mgmt_txrx path.\n"
-        "\t\t\t * Our tagged WMI injection path bypasses mgmt_txrx completion\n"
-        "\t\t\t * bookkeeping and hangs normal association -> connection-time\n"
-        "\t\t\t * deadlock/SSR. Restore exact native behavior here so normal\n"
-        "\t\t\t * WiFi mode is bit-identical to the stock driver. */\n"
-        "\t\t\tstatus = wlan_mgmt_txrx_mgmt_frame_tx(peer,\n"
-        "\t\t\t\t\t\t\t      wma_handle->mac_context,\n"
-        "\t\t\t\t\t\t\t      (qdf_nbuf_t)tx_frame,\n"
-        "\t\t\t\t\t\t\t      NULL,\n"
-        "\t\t\t\t\t\t\t      tx_frm_ota_comp_cb,\n"
-        "\t\t\t\t\t\t\t      WLAN_UMAC_COMP_MLME,\n"
-        "\t\t\t\t\t\t\t      &mgmt_param);\n"
-        "\t\t\twma_err_rl(\"mon_tx: NATIVE peerless mgmt tx vdev=%u len=%u st=%d\",\n"
-        "\t\t\t\t   vdev_id, frmLen, status);\n"
         "\t\t} else {\n"
         "\t\t\tstatus = QDF_STATUS_E_INVAL;\n"
         "\t\t\twma_err_rl(\"mon_tx: no vdev for monitor mgmt tx (vdev=%u)\", vdev_id);\n"
@@ -2401,7 +2105,7 @@ else:
 					tx_vdev_id = __inj;
 					tx_vdev = wma_handle->interfaces[__inj].vdev;
 				} else {
-					wma_err_rl("mon_tx: inject vdev not ready, fallback mon_vdev=%u freq=%u (enable mon_inject_legacy/default on and wait after monitor up)",
+					wma_err_rl("mon_tx: inject vdev not ready, fallback mon_vdev=%u freq=%u (enable mon_inject_enable/default on and wait after monitor up)",
 						   vdev_id, mgmt_param.chanfreq);
 				}
 			}
@@ -2536,8 +2240,7 @@ else:
             "\t}"
         )
         new_tx = (
-            "\tif (!peer && iface && iface->vdev && mon_helper_enable &&\n"
-            "\t\t\t\t\t    cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
+            "\tif (!peer && iface && iface->vdev && mon_helper_enable) {\n"
             "\t\t/* Monitor inject via hidden AP helper (DP/WMI). */\n"
             "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
             "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
@@ -2550,6 +2253,45 @@ else:
             "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
             "\t\t\tdownld_comp_required = false;\n"
             "\t\t}\n"
+            "\t} else if (!peer && iface && iface->vdev && mon_direct_dp) {\n"
+            "\t\t/* Helper off: DP-direct TX on the monitor vdev itself\n"
+            "\t\t * (POCO-style). Avoids helper-vdev setup and avoids the\n"
+            "\t\t * old desc-id-0 mgmt-send path.\n"
+            "\t\t */\n"
+            "\t\tol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);\n"
+            "\t\tstruct cdp_tx_exception_metadata tx_exc = {0};\n"
+            "\t\tqdf_nbuf_t unsent;\n"
+            "\n"
+            "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
+            "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
+            "\t\tqdf_nbuf_set_next((qdf_nbuf_t)tx_frame, NULL);\n"
+            "\t\ttx_exc.peer_id = CDP_INVALID_PEER;\n"
+            "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
+            "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
+            "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
+            "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
+            "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
+            "\t\t */\n"
+            "\t\t{\n"
+            "\t\t\tstatic int mon_exc_limit_done;\n"
+            "\t\t\tif (!mon_exc_limit_done && soc) {\n"
+            "\t\t\t\tcdp_soc_set_param(soc,\n"
+            "\t\t\t\t\tDP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);\n"
+            "\t\t\t\tmon_exc_limit_done = 1;\n"
+            "\t\t\t\twma_err_rl(\"mon_tx: bumped MSDU_EXCEPTION_DESC=4096\");\n"
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
+            "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
+            "\t\t\t\t\t       &tx_exc)\n"
+            "\t\t\t     : (qdf_nbuf_t)tx_frame;\n"
+            "\t\tif (unsent) {\n"
+            "\t\t\t/* common path below frees tx_frame on error */\n"
+            "\t\t\tatomic64_inc(&g_cupid_mon.dp_failed);\n"
+            "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_FAIL vdev=%u freq=%u len=%u fail=%lld\",\n"
+            "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
+            "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_failed));\n"
+            "\t\t\tstatus = QDF_STATUS_E_FAILURE;\n"
             "\t\t} else {\n"
             "\t\t\tatomic64_inc(&g_cupid_mon.dp_submitted);\n"
             "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_SUB vdev=%u freq=%u len=%u sub=%lld\",\n"
@@ -2725,11 +2467,126 @@ if "cupid_mon_helper_complete" not in wma_mgmt_src:
 else:
     print("INFO: cupid_mon_helper_complete already present in wma_mgmt.c")
 
-# cupid v65: dp_tx.c raw-allow/release-counter, per-frame injection
-# metadata and cdp_tx_exception_metadata extension REMOVED entirely
-# (normal-mode FW RDDM isolation; legacy route needs none of them).
-# cupid v64: dp_main.c monitor-poll/interrupt patches REMOVED entirely.
-# These were dp_exc-legacy hooks running inside dp_interrupt_timer (every
-# mode). Device-recovery loop on normal STA connect (bugreport #63) made
-# the remaining per-timer driver-side code the primary suspect on the
-# normal path; capture/inject do not need it (WMI mgmt TX path only).
+# ---------------------------------------------------------------------------
+# 4. Patch dp_tx.c (allow non-DATA raw frames + DP completion counter)
+# ---------------------------------------------------------------------------
+dtx_src = dp_tx_path.read_text()
+if "cupid_mon_dp_release_notify" not in dtx_src:
+    decl_anchor = "static void\ndp_tx_desc_release("
+    decl_insert = "extern void cupid_mon_dp_release_notify(uint8_t comp_status);\n\n" + decl_anchor
+    assert dtx_src.count(decl_anchor) == 1, "decl_anchor mismatch in dp_tx.c"
+    dtx_src = dtx_src.replace(decl_anchor, decl_insert, 1)
+
+    rel_anchor = "\tdp_tx_desc_free(soc, tx_desc, desc_pool_id);"
+    rel_replace = (
+        "\tif (tx_desc->flags & DP_TX_DESC_FLAG_TO_FW)\n"
+        "\t\tcupid_mon_dp_release_notify(comp_status);\n"
+        + rel_anchor
+    )
+    assert dtx_src.count(rel_anchor) == 1, "rel_anchor mismatch in dp_tx.c"
+    dtx_src = dtx_src.replace(rel_anchor, rel_replace, 1)
+
+    raw_anchor = (
+        "\t/* Continue only if frames are of DATA type */\n"
+        "\tif (!DP_FRAME_IS_DATA(qos_wh)) {\n"
+        "\t\tDP_STATS_INC(vdev, tx_i.raw.invalid_raw_pkt_datatype, 1);\n"
+        "\t\tdp_tx_debug(\"Pkt. recd is of not data type\");\n"
+        "\t\tgoto error;\n"
+        "\t}"
+    )
+    raw_replace = (
+        "\t/* Allow non-DATA raw frames when tx_encap_type is RAW (monitor injection) */\n"
+        "\tif (!DP_FRAME_IS_DATA(qos_wh) && vdev->tx_encap_type != htt_cmn_pkt_type_raw) {\n"
+        "\t\tDP_STATS_INC(vdev, tx_i.raw.invalid_raw_pkt_datatype, 1);\n"
+        "\t\tdp_tx_debug(\"Pkt. recd is of not data type\");\n"
+        "\t\tgoto error;\n"
+        "\t}"
+    )
+    assert dtx_src.count(raw_anchor) == 1, "raw_anchor mismatch in dp_tx.c"
+    dtx_src = dtx_src.replace(raw_anchor, raw_replace, 1)
+
+    dp_tx_path.write_text(dtx_src)
+    print("OK: patched dp_tx.c (allow raw non-DATA + DP completion notify)")
+else:
+    print("INFO: cupid_mon_dp_release_notify already present in dp_tx.c")
+
+# ---------------------------------------------------------------------------
+# 5. Patch dp_main.c (dp_monitor_poll_tx_completions in dp_interrupt_timer)
+# ---------------------------------------------------------------------------
+dmain_src = dp_main_path.read_text()
+if "dp_monitor_poll_tx_completions" not in dmain_src:
+    timer_anchor = "static void dp_interrupt_timer(void *arg)"
+    poll_fn = """static void dp_monitor_poll_tx_completions(struct dp_soc *soc)
+{
+\tuint32_t quota = 64, done;
+\tint ctx, ring;
+
+\tif (!soc || soc->intr_mode != DP_INTR_POLL ||
+\t    !soc->cdp_soc.ol_ops || !soc->cdp_soc.ol_ops->get_con_mode ||
+\t    soc->cdp_soc.ol_ops->get_con_mode() != QDF_GLOBAL_MONITOR_MODE)
+\t\treturn;
+\tfor (ctx = 0; ctx < wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx); ctx++) {
+\t\tstruct dp_intr *intr = &soc->intr_ctx[ctx];
+
+\t\tfor (ring = 0; ring < MAX_TCL_DATA_RINGS; ring++) {
+\t\t\tif (!(intr->tx_ring_mask & BIT(ring)) ||
+\t\t\t    !soc->tx_comp_ring[ring].hal_srng)
+\t\t\t\tcontinue;
+\t\t\tdone = dp_tx_comp_handler(intr, soc,
+\t\t\t\t\t\t  soc->tx_comp_ring[ring].hal_srng,
+\t\t\t\t\t\t  ring, quota);
+\t\t\tif (done)
+\t\t\t\tintr->intr_stats.num_tx_ring_masks[ring]++;
+\t\t\tif (done >= quota)
+\t\t\t\treturn;
+\t\t\tquota -= done;
+\t\t}
+\t}
+}
+
+"""
+    assert dmain_src.count(timer_anchor) == 1, "timer_anchor mismatch in dp_main.c"
+    dmain_src = dmain_src.replace(timer_anchor, poll_fn + timer_anchor, 1)
+
+    call_anchor = "\tif (!qdf_atomic_read(&soc->cmn_init_done))\n\t\treturn;\n\n\tif (dp_monitor_is_chan_band_known(pdev)) {"
+    call_replace = (
+        "\tif (!qdf_atomic_read(&soc->cmn_init_done))\n"
+        "\t\treturn;\n"
+        "\tdp_monitor_poll_tx_completions(soc);\n\n"
+        "\tif (dp_monitor_is_chan_band_known(pdev)) {"
+    )
+    assert dmain_src.count(call_anchor) == 1, "call_anchor mismatch in dp_main.c"
+    dmain_src = dmain_src.replace(call_anchor, call_replace, 1)
+    intr_guard_anchor = "\t\t\tdp_intr_id = soc->mon_intr_id_lmac_map[lmac_id];"
+    intr_guard_replace = (
+        intr_guard_anchor + "\n"
+        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
+        "\t\t\t\tdp_intr_id = 0;"
+    )
+    if intr_guard_anchor in dmain_src and dmain_src.count("dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx)") < 1:
+        assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
+        dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
+
+    proc_guard_anchor = "\tstart_time = qdf_get_log_timestamp();"
+    proc_guard_replace = (
+        "\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
+        "\t\tdp_intr_id = 0;\n"
+        + proc_guard_anchor
+    )
+    if proc_guard_anchor in dmain_src and "\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n\t\tdp_intr_id = 0;\n\tstart_time = qdf_get_log_timestamp();" not in dmain_src:
+        assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
+        dmain_src = dmain_src.replace(proc_guard_anchor, proc_guard_replace, 1)
+
+    broken = (
+        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
+        "\t\t\t\tdp_intr_id = 0;\n"
+        "\t\t\t\twork_done = dp_monitor_process(soc,"
+    )
+    if broken in dmain_src:
+        dmain_src = dmain_src.replace(broken, "\t\t\t\twork_done = dp_monitor_process(soc,", 1)
+        print("OK: removed broken dp_intr_id guard before work_done")
+
+    dp_main_path.write_text(dmain_src)
+    print("OK: patched dp_main.c (dp_monitor_poll_tx_completions)")
+else:
+    print("INFO: dp_monitor_poll_tx_completions already present in dp_main.c")
