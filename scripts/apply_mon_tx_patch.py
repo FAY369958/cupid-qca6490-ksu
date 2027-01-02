@@ -467,7 +467,7 @@ static void cupid_mon_inject_work_fn(struct work_struct *work)
  * adaptation. Uses the kernel radiotap iterator for spec-correct
  * alignment handling (incl. extended present bitmaps).
  */
-static void cupid_mon_rtap_parse(const uint8_t *rt, uint16_t rt_len,
+static __maybe_unused void cupid_mon_rtap_parse(const uint8_t *rt, uint16_t rt_len,
 				 uint32_t *rt_freq, uint8_t *rate_500k,
 				 uint8_t *mcs_idx, bool *has_rate,
 				 bool *has_mcs)
