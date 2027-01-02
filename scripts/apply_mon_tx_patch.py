@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v47) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v64) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
 v46 = prewipe 时序修正（真机日志钉死卡死机制后的一次性修复）：
   - 真机 live-dmesg 铁证：所有卡死 = "PSOC_x VDEV_x: DELETE requested,
@@ -3088,83 +3088,8 @@ if "cupid v41" not in cmn_src:
 else:
     print("INFO: cdp_tx_exception_metadata already extended (cupid v41)")
 
-# ---------------------------------------------------------------------------
-# 5. Patch dp_main.c (dp_monitor_poll_tx_completions in dp_interrupt_timer)
-# ---------------------------------------------------------------------------
-dmain_src = dp_main_path.read_text()
-if "dp_monitor_poll_tx_completions" not in dmain_src:
-    timer_anchor = "static void dp_interrupt_timer(void *arg)"
-    poll_fn = """static void dp_monitor_poll_tx_completions(struct dp_soc *soc)
-{
-\tuint32_t quota = 64, done;
-\tint ctx, ring;
-
-\tif (!soc || soc->intr_mode != DP_INTR_POLL ||
-\t    !soc->cdp_soc.ol_ops || !soc->cdp_soc.ol_ops->get_con_mode ||
-\t    soc->cdp_soc.ol_ops->get_con_mode() != QDF_GLOBAL_MONITOR_MODE)
-\t\treturn;
-\tfor (ctx = 0; ctx < wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx); ctx++) {
-\t\tstruct dp_intr *intr = &soc->intr_ctx[ctx];
-
-\t\tfor (ring = 0; ring < MAX_TCL_DATA_RINGS; ring++) {
-\t\t\tif (!(intr->tx_ring_mask & BIT(ring)) ||
-\t\t\t    !soc->tx_comp_ring[ring].hal_srng)
-\t\t\t\tcontinue;
-\t\t\tdone = dp_tx_comp_handler(intr, soc,
-\t\t\t\t\t\t  soc->tx_comp_ring[ring].hal_srng,
-\t\t\t\t\t\t  ring, quota);
-\t\t\tif (done)
-\t\t\t\tintr->intr_stats.num_tx_ring_masks[ring]++;
-\t\t\tif (done >= quota)
-\t\t\t\treturn;
-\t\t\tquota -= done;
-\t\t}
-\t}
-}
-
-"""
-    assert dmain_src.count(timer_anchor) == 1, "timer_anchor mismatch in dp_main.c"
-    dmain_src = dmain_src.replace(timer_anchor, poll_fn + timer_anchor, 1)
-
-    call_anchor = "\tif (!qdf_atomic_read(&soc->cmn_init_done))\n\t\treturn;\n\n\tif (dp_monitor_is_chan_band_known(pdev)) {"
-    call_replace = (
-        "\tif (!qdf_atomic_read(&soc->cmn_init_done))\n"
-        "\t\treturn;\n"
-        "\tdp_monitor_poll_tx_completions(soc);\n\n"
-        "\tif (dp_monitor_is_chan_band_known(pdev)) {"
-    )
-    assert dmain_src.count(call_anchor) == 1, "call_anchor mismatch in dp_main.c"
-    dmain_src = dmain_src.replace(call_anchor, call_replace, 1)
-    intr_guard_anchor = "\t\t\tdp_intr_id = soc->mon_intr_id_lmac_map[lmac_id];"
-    intr_guard_replace = (
-        intr_guard_anchor + "\n"
-        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
-        "\t\t\t\tdp_intr_id = 0;"
-    )
-    if intr_guard_anchor in dmain_src and dmain_src.count("dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx)") < 1:
-        assert dmain_src.count(intr_guard_anchor) == 1, "intr_guard_anchor mismatch in dp_main.c"
-        dmain_src = dmain_src.replace(intr_guard_anchor, intr_guard_replace, 1)
-
-    proc_guard_anchor = "\tstart_time = qdf_get_log_timestamp();"
-    proc_guard_replace = (
-        "\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
-        "\t\tdp_intr_id = 0;\n"
-        + proc_guard_anchor
-    )
-    if proc_guard_anchor in dmain_src and "\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n\t\tdp_intr_id = 0;\n\tstart_time = qdf_get_log_timestamp();" not in dmain_src:
-        assert dmain_src.count(proc_guard_anchor) == 1, "proc_guard_anchor mismatch in dp_main.c"
-        dmain_src = dmain_src.replace(proc_guard_anchor, proc_guard_replace, 1)
-
-    broken = (
-        "\t\t\tif (dp_intr_id >= wlan_cfg_get_num_contexts(soc->wlan_cfg_ctx))\n"
-        "\t\t\t\tdp_intr_id = 0;\n"
-        "\t\t\t\twork_done = dp_monitor_process(soc,"
-    )
-    if broken in dmain_src:
-        dmain_src = dmain_src.replace(broken, "\t\t\t\twork_done = dp_monitor_process(soc,", 1)
-        print("OK: removed broken dp_intr_id guard before work_done")
-
-    dp_main_path.write_text(dmain_src)
-    print("OK: patched dp_main.c (dp_monitor_poll_tx_completions)")
-else:
-    print("INFO: dp_monitor_poll_tx_completions already present in dp_main.c")
+# cupid v64: dp_main.c monitor-poll/interrupt patches REMOVED entirely.
+# These were dp_exc-legacy hooks running inside dp_interrupt_timer (every
+# mode). Device-recovery loop on normal STA connect (bugreport #63) made
+# the remaining per-timer driver-side code the primary suspect on the
+# normal path; capture/inject do not need it (WMI mgmt TX path only).
