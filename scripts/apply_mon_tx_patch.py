@@ -1252,7 +1252,7 @@ static const struct kernel_param_ops cupid_mon_helper_enable_ops = {
 	.set = cupid_mon_helper_enable_set,
 	.get = param_get_bool,
 };
-static bool mon_helper_enable = true;
+static bool mon_helper_enable = false;
 module_param_cb(mon_helper_enable, &cupid_mon_helper_enable_ops,
 		&mon_helper_enable, 0644);
 MODULE_PARM_DESC(mon_helper_enable,
@@ -1814,9 +1814,12 @@ static QDF_STATUS cupid_mon_helper_enqueue(tp_wma_handle wma,
 {
 	/* v69: NO helper vdev. Return E_BUSY so caller falls through to
 	 * direct monitor vdev WMI mgmt TX path. */
+	(void)wma;
+	(void)mon_vdev_id;
+	(void)chanfreq;
+	(void)nbuf;
 	return QDF_STATUS_E_BUSY;
-}
-/* WMI-layer mgmt tx (2-arg) is declared by wmi_unified_api.h; keep a
+}/* WMI-layer mgmt tx (2-arg) is declared by wmi_unified_api.h; keep a
  * fallback prototype only if needed by the include graph. */
 
 /* Probe: write 1 to trigger one ensure() without sending frames. */
