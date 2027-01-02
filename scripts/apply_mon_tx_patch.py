@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Monitor injection patcher (v64) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
+Monitor injection patcher (v65) for Xiaomi 12 (cupid, QCA6490 / qcacld-3.0).
 
 v46 = prewipe 时序修正（真机日志钉死卡死机制后的一次性修复）：
   - 真机 live-dmesg 铁证：所有卡死 = "PSOC_x VDEV_x: DELETE requested,
@@ -99,8 +99,7 @@ dp_tx_path = cmn_dp_dir / "dp_tx.c"
 dp_main_path = cmn_dp_dir / "dp_main.c"
 cmn_struct_path = cmn_dp_dir.parent / "inc/cdp_txrx_cmn_struct.h"
 
-for p in (hdd_path, wma_data_path, wma_mgmt_path, dp_tx_path, dp_main_path,
-          cmn_struct_path):
+for p in (hdd_path, wma_data_path, wma_mgmt_path, dp_tx_path, dp_main_path):
     if not p.exists():
         raise SystemExit(f"ERROR: missing expected file: {p}")
 
@@ -288,6 +287,9 @@ static __maybe_unused void cupid_mon_destroy_inject_adapter(struct hdd_context *
 		extern void cupid_mon_helper_prewipe(uint8_t vdev_id);
 
 		cupid_mon_helper_prewipe(inj->vdev_id);
+		/* v65: FW needs real time to finish the STOP/DOWN state machines
+		 * before SME issues VDEV_DELETE (rsp_timer timeout = SSR). */
+		msleep(500);
 	}
 	hdd_stop_adapter(hdd_ctx, inj);
 	hdd_err_rl("cupid_inject: destroy stop_adapter done vdev=%u took=%ums",
@@ -509,147 +511,6 @@ static void cupid_mon_rtap_parse(const uint8_t *rt, uint16_t rt_len,
  * On success DP owns the skb (freed at TX completion); on failure the skb
  * is returned and freed here. Always consumes skb.
  */
-static netdev_tx_t cupid_mon_xmit_dp_exc(struct sk_buff *skb,
-					 struct hdd_adapter *adapter,
-					 uint16_t rtap_len, uint16_t frm_len)
-{
-	struct cdp_tx_exception_metadata exc = {0};
-	ol_txrx_soc_handle soc;
-	qdf_nbuf_t unsent;
-	uint32_t rt_freq = 0, chanfreq = 0;
-	uint8_t rate_500k = 0, mcs_idx = 0;
-	bool has_rate = false, has_mcs = false;
-	static int dp_exc_limit_done;
-	static int dp_exc_vdev_ready;
-	static uint16_t dp_cookie = 0xC1D0;
-
-	extern void cupid_mon_dp_submit_notify(int ok);
-
-	if (adapter->vdev_id == 0xFF) {
-		kfree_skb(skb);
-		return NETDEV_TX_OK;
-	}
-	soc = cds_get_context(QDF_MODULE_ID_SOC);
-	if (!soc) {
-		kfree_skb(skb);
-		return NETDEV_TX_OK;
-	}
-
-	cupid_mon_rtap_parse(skb->data, rtap_len, &rt_freq, &rate_500k,
-			     &mcs_idx, &has_rate, &has_mcs);
-
-	exc.peer_id = CDP_INVALID_PEER;
-	/* tid 0: HTT_TX_EXT_TID_INVALID OOBs pdev->tid_stats
-	 * (CDP_MAX_DATA_TIDS=9), so use the safe exception-path value. */
-	exc.tid = 0;
-	exc.tx_encap_type = htt_cmn_pkt_type_raw;
-	exc.sec_type = CDP_INVALID_SEC_TYPE;
-	exc.is_tx_sniffer = 1;
-	/* dp_check_exc_metadata() rejects sniffer frames with cookie 0. */
-	dp_cookie++;
-	if (dp_cookie < 0xC1D0)
-		dp_cookie = 0xC1D0;
-	exc.ppdu_cookie = dp_cookie;
-
-	/* Prefer the channel the monitor vdev was started on; radiotap
-	 * channel is the fallback. 0 -> firmware uses the vdev home channel.
-	 */
-	if (adapter->mon_chan_freq)
-		chanfreq = adapter->mon_chan_freq;
-	else if (rt_freq)
-		chanfreq = rt_freq;
-	if (chanfreq) {
-		exc.valid_chanfreq = 1;
-		exc.chanfreq = (uint16_t)chanfreq;
-	}
-
-	if (cupid_mon_inject_rate) {
-		if (has_mcs && mcs_idx <= 11) {
-			exc.valid_preamble = 1;
-			exc.preamble_type = HTT_TX_MSDU_EXT2_DESC_PREAM_HT;
-			exc.valid_mcs_mask = 1;
-			exc.mcs_mask = 1u << mcs_idx;
-			exc.valid_nss_mask = 1;
-			exc.nss_mask = 1u << (mcs_idx >> 3);
-		} else if (has_rate) {
-			/* radiotap rate is in 0.5 Mb/s units */
-			static const uint8_t ofdm_tbl[8] = {
-				12, 18, 24, 36, 48, 72, 96, 108 };
-			static const uint8_t cck_tbl[4] = { 2, 4, 11, 22 };
-			uint8_t idx = 0xFF, i;
-
-			for (i = 0; i < 8; i++) {
-				if (rate_500k == ofdm_tbl[i]) {
-					idx = i;
-					exc.preamble_type =
-						HTT_TX_MSDU_EXT2_DESC_PREAM_OFDM;
-					break;
-				}
-			}
-			for (i = 0; i < 4 && idx == 0xFF; i++) {
-				if (rate_500k == cck_tbl[i]) {
-					idx = i;
-					exc.preamble_type =
-						HTT_TX_MSDU_EXT2_DESC_PREAM_CCK;
-					break;
-				}
-			}
-			if (idx != 0xFF) {
-				exc.valid_preamble = 1;
-				exc.valid_mcs_mask = 1;
-				exc.mcs_mask = 1u << idx;
-			}
-		}
-		exc.valid_retries = 1;
-		exc.retry_limit = 1; /* transmit once, no retries */
-	}
-
-	if (!dp_exc_vdev_ready && adapter->vdev_id != 0xFF) {
-		/* cupid v43: mon_open runs before the objmgr vdev attaches
-		 * (vdev_id=0xFF there), so the raw-encap vdev param and the TX
-		 * flow-pool mapping may have been skipped. Redo them lazily on
-		 * the first frame when vdev_id is guaranteed valid; both are
-		 * idempotent (param set + create_flow_pool reattach). */
-		cdp_config_param_type vdev_param = {0};
-		QDF_STATUS raw_status;
-
-		vdev_param.cdp_vdev_param_tx_encap = htt_cmn_pkt_type_raw;
-		raw_status = cdp_txrx_set_vdev_param(soc, adapter->vdev_id,
-						     CDP_TX_ENCAP_TYPE, vdev_param);
-		(void)cdp_flow_pool_map(soc, OL_TXRX_PDEV_ID, adapter->vdev_id);
-		dp_exc_vdev_ready = 1;
-		hdd_err_rl("mon_tx: lazy raw_encap+pool_map vdev=%u st=%d",
-			   adapter->vdev_id, raw_status);
-	}
-
-	if (!dp_exc_limit_done) {
-		/* Default num_msdu_exception_desc may be 0; without the bump
-		 * dp_tx_exception_limit_check() rejects every frame. */
-		cdp_soc_set_param(soc, DP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);
-		dp_exc_limit_done = 1;
-		hdd_err_rl("mon_tx: bumped MSDU_EXCEPTION_DESC=4096");
-	}
-
-	qdf_nbuf_set_next((qdf_nbuf_t)skb, NULL);
-	qdf_nbuf_pull_head((qdf_nbuf_t)skb, rtap_len);
-
-	unsent = cdp_tx_send_exc(soc, adapter->vdev_id, (qdf_nbuf_t)skb, &exc);
-	if (unsent) {
-		cupid_mon_dp_submit_notify(0);
-		hdd_err_rl("mon_tx: DP_EXC_FAIL vdev=%u freq=%u len=%u rtap=%u",
-			   adapter->vdev_id, (unsigned)chanfreq,
-			   (unsigned)qdf_nbuf_len(unsent), rtap_len);
-		qdf_nbuf_free(unsent);
-		return NETDEV_TX_OK;
-	}
-	cupid_mon_dp_submit_notify(1);
-	hdd_err_rl("mon_tx: DP_EXC_SUB vdev=%u freq=%u len=%u mcs=0x%x pream=%u cookie=0x%x rate=%u",
-		   adapter->vdev_id, (unsigned)chanfreq, frm_len,
-		   exc.mcs_mask, exc.preamble_type, exc.ppdu_cookie,
-		   rate_500k);
-	return NETDEV_TX_OK;
-}
-
 static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 					      struct net_device *net_dev)
 {
@@ -712,11 +573,11 @@ static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
 	 */
 	if (adapter->device_mode == QDF_MONITOR_MODE &&
 	    !cupid_mon_inject_legacy) {
-		if (!cupid_mon_inject_dp) {
-			kfree_skb(skb);
-			return NETDEV_TX_OK;
-		}
-		return cupid_mon_xmit_dp_exc(skb, adapter, rtap_len, frm_len);
+		/* cupid v65: direct-DP route removed entirely (normal-mode FW
+		 * RDDM on connect made every shared-DP patch a liability).
+		 * Non-legacy monitor TX is dropped; capture keeps working. */
+		kfree_skb(skb);
+		return NETDEV_TX_OK;
 	}
 
 	hdd_err_rl("mon_tx: legacy route (cupidinj0) mon_vdev=%u len=%u rtap=%u",
@@ -2688,46 +2549,6 @@ else:
             "\t\t\twma_handle->umac_data_ota_ack_cb = NULL;\n"
             "\t\t\tdownld_comp_required = false;\n"
             "\t\t}\n"
-            "\t} else if (!peer && iface && iface->vdev && mon_direct_dp &&\n"
-            "\t\t\t\t       cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {\n"
-            "\t\t/* Helper off: DP-direct TX on the monitor vdev itself\n"
-            "\t\t * (POCO-style). Avoids helper-vdev setup and avoids the\n"
-            "\t\t * old desc-id-0 mgmt-send path.\n"
-            "\t\t */\n"
-            "\t\tol_txrx_soc_handle soc = cds_get_context(QDF_MODULE_ID_SOC);\n"
-            "\t\tstruct cdp_tx_exception_metadata tx_exc = {0};\n"
-            "\t\tqdf_nbuf_t unsent;\n"
-            "\n"
-            "\t\tif (!mgmt_param.chanfreq && iface->ch_freq)\n"
-            "\t\t\tmgmt_param.chanfreq = iface->ch_freq;\n"
-            "\t\tqdf_nbuf_set_next((qdf_nbuf_t)tx_frame, NULL);\n"
-            "\t\ttx_exc.peer_id = CDP_INVALID_PEER;\n"
-            "\t\ttx_exc.tid = 0; /* best-effort; invalid TID OOBs tid_stats */\n"
-            "\t\ttx_exc.tx_encap_type = htt_cmn_pkt_type_raw;\n"
-            "\t\ttx_exc.sec_type = CDP_INVALID_SEC_TYPE;\n"
-            "\t\t/* Default num_msdu_exception_desc may be 0, which makes\n"
-            "\t\t * dp_tx_exception_limit_check() reject every frame.\n"
-            "\t\t */\n"
-            "\t\t{\n"
-            "\t\t\tstatic int mon_exc_limit_done;\n"
-            "\t\t\tif (!mon_exc_limit_done && soc) {\n"
-            "\t\t\t\tcdp_soc_set_param(soc,\n"
-            "\t\t\t\t\tDP_SOC_PARAM_MSDU_EXCEPTION_DESC, 4096);\n"
-            "\t\t\t\tmon_exc_limit_done = 1;\n"
-            "\t\t\t\twma_err_rl(\"mon_tx: bumped MSDU_EXCEPTION_DESC=4096\");\n"
-            "\t\t\t}\n"
-            "\t\t}\n"
-            "\t\tunsent = soc ? cdp_tx_send_exc(soc, vdev_id,\n"
-            "\t\t\t\t\t       (qdf_nbuf_t)tx_frame,\n"
-            "\t\t\t\t\t       &tx_exc)\n"
-            "\t\t\t     : (qdf_nbuf_t)tx_frame;\n"
-            "\t\tif (unsent) {\n"
-            "\t\t\t/* common path below frees tx_frame on error */\n"
-            "\t\t\tatomic64_inc(&g_cupid_mon.dp_failed);\n"
-            "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_FAIL vdev=%u freq=%u len=%u fail=%lld\",\n"
-            "\t\t\t\t   vdev_id, mgmt_param.chanfreq, frmLen,\n"
-            "\t\t\t\t   atomic64_read(&g_cupid_mon.dp_failed));\n"
-            "\t\t\tstatus = QDF_STATUS_E_FAILURE;\n"
             "\t\t} else {\n"
             "\t\t\tatomic64_inc(&g_cupid_mon.dp_submitted);\n"
             "\t\t\twma_err_rl(\"mon_tx: DP_DIRECT_SUB vdev=%u freq=%u len=%u sub=%lld\",\n"
@@ -2903,191 +2724,9 @@ if "cupid_mon_helper_complete" not in wma_mgmt_src:
 else:
     print("INFO: cupid_mon_helper_complete already present in wma_mgmt.c")
 
-# ---------------------------------------------------------------------------
-# 4. Patch dp_tx.c (allow non-DATA raw frames + DP completion counter)
-# ---------------------------------------------------------------------------
-dtx_src = dp_tx_path.read_text()
-if "cupid_mon_dp_release_notify" not in dtx_src:
-    # cupid v41: tolerate both the pinned (static) and newer (non-static)
-    # dp_tx_desc_release signatures across cmn trees.
-    decl_anchor = None
-    for cand in ("static void\ndp_tx_desc_release(",
-                 "void\ndp_tx_desc_release("):
-        if dtx_src.count(cand) == 1:
-            decl_anchor = cand
-            break
-    if decl_anchor is None:
-        raise SystemExit("ERROR: dp_tx_desc_release signature not found in dp_tx.c")
-    decl_insert = "extern void cupid_mon_dp_release_notify(uint8_t comp_status);\n\n" + decl_anchor
-    dtx_src = dtx_src.replace(decl_anchor, decl_insert, 1)
-
-    rel_anchor = "\tdp_tx_desc_free(soc, tx_desc, desc_pool_id);"
-    rel_replace = (
-        "\tif (tx_desc->flags & DP_TX_DESC_FLAG_TO_FW)\n"
-        "\t\tcupid_mon_dp_release_notify(comp_status);\n"
-        + rel_anchor
-    )
-    rel_i = dtx_src.find(decl_anchor)
-    rel_j = dtx_src.find(rel_anchor, rel_i)
-    if rel_j < 0:
-        raise SystemExit("ERROR: dp_tx_desc_free call not found in dp_tx_desc_release")
-    dtx_src = dtx_src[:rel_j] + rel_replace + dtx_src[rel_j:]
-
-    raw_anchor = (
-        "\t/* Continue only if frames are of DATA type */\n"
-        "\tif (!DP_FRAME_IS_DATA(qos_wh)) {\n"
-        "\t\tDP_STATS_INC(vdev, tx_i.raw.invalid_raw_pkt_datatype, 1);\n"
-        "\t\tdp_tx_debug(\"Pkt. recd is of not data type\");\n"
-        "\t\tgoto error;\n"
-        "\t}"
-    )
-    raw_replace = (
-        "\t/* Allow non-DATA raw frames when tx_encap_type is RAW (monitor injection) */\n"
-        "\tif (!DP_FRAME_IS_DATA(qos_wh) && vdev->tx_encap_type != htt_cmn_pkt_type_raw) {\n"
-        "\t\tDP_STATS_INC(vdev, tx_i.raw.invalid_raw_pkt_datatype, 1);\n"
-        "\t\tdp_tx_debug(\"Pkt. recd is of not data type\");\n"
-        "\t\tgoto error;\n"
-        "\t}"
-    )
-    assert dtx_src.count(raw_anchor) == 1, "raw_anchor mismatch in dp_tx.c"
-    dtx_src = dtx_src.replace(raw_anchor, raw_replace, 1)
-
-    dp_tx_path.write_text(dtx_src)
-    print("OK: patched dp_tx.c (allow raw non-DATA + DP completion notify)")
-else:
-    print("INFO: cupid_mon_dp_release_notify already present in dp_tx.c")
-
-# ---------------------------------------------------------------------------
-# 4b. Patch dp_tx.c (cupid v41: per-frame injection params on the exception
-#     path). dp_tx_add_tx_sniffer_meta_data() zeroes msdu_info->meta_data
-#     (the htt_tx_msdu_desc_ext2_t) and sets standalone/host-opaque flags;
-#     the new helper layers the optional chanfreq/preamble/mcs/nss/bw/gi/
-#     retries overrides from the extended cdp_tx_exception_metadata on top
-#     of the same ext2 metadata. host_tx_desc_pool is set for data frames
-#     (mirrors the mesh path; FW expects it under TQM-bypass).
-# ---------------------------------------------------------------------------
-dtx_src = dp_tx_path.read_text()
-if "dp_tx_add_injection_metadata" not in dtx_src:
-    sniffer_tail = ("\tmsdu_info->exception_fw = 1;\n"
-                    "\tmsdu_info->is_tx_sniffer = 1;\n"
-                    "}\n")
-    inj_helper = (
-        "\tmsdu_info->exception_fw = 1;\n"
-        "\tmsdu_info->is_tx_sniffer = 1;\n"
-        "}\n"
-        "\n"
-        "/* cupid v41: apply optional per-frame injection TX params carried\n"
-        " * in the extended cdp_tx_exception_metadata onto the HTT ext2\n"
-        " * metadata consumed by the exception path. Called right after\n"
-        " * dp_tx_add_tx_sniffer_meta_data() so the sniffer/standalone flags\n"
-        " * set there are preserved.\n"
-        " */\n"
-        "static void dp_tx_add_injection_metadata(\n"
-        "\tstruct dp_tx_msdu_info_s *msdu_info, qdf_nbuf_t nbuf,\n"
-        "\tstruct cdp_tx_exception_metadata *tx_exc_metadata)\n"
-        "{\n"
-        "\tstruct htt_tx_msdu_desc_ext2_t *meta_data =\n"
-        "\t\t\t(struct htt_tx_msdu_desc_ext2_t *)&msdu_info->meta_data[0];\n"
-        "\tuint8_t fc0 = ((uint8_t *)qdf_nbuf_data(nbuf))[0];\n"
-        "\n"
-        "\t/* Data frames only: FW expects host_tx_desc_pool when it uses\n"
-        "\t * TQM-bypass for data (see htt.h field doc / mesh path).\n"
-        "\t */\n"
-        "\tif ((fc0 & 0x0C) == 0x08)\n"
-        "\t\tmeta_data->host_tx_desc_pool = 1;\n"
-        "\n"
-        "\tif (tx_exc_metadata->valid_chanfreq && tx_exc_metadata->chanfreq) {\n"
-        "\t\tmeta_data->valid_chanfreq = 1;\n"
-        "\t\tmeta_data->chanfreq = tx_exc_metadata->chanfreq;\n"
-        "\t}\n"
-        "\tif (tx_exc_metadata->valid_mcs_mask) {\n"
-        "\t\tmeta_data->valid_mcs_mask = 1;\n"
-        "\t\tmeta_data->mcs_mask = tx_exc_metadata->mcs_mask;\n"
-        "\t}\n"
-        "\tif (tx_exc_metadata->valid_nss_mask) {\n"
-        "\t\tmeta_data->valid_nss_mask = 1;\n"
-        "\t\tmeta_data->nss_mask = tx_exc_metadata->nss_mask;\n"
-        "\t}\n"
-        "\tif (tx_exc_metadata->valid_preamble) {\n"
-        "\t\tmeta_data->valid_preamble_type = 1;\n"
-        "\t\tmeta_data->pream_type = tx_exc_metadata->preamble_type;\n"
-        "\t}\n"
-        "\tif (tx_exc_metadata->valid_bw_info) {\n"
-        "\t\tmeta_data->valid_bw_info = 1;\n"
-        "\t\tmeta_data->bw_mask = tx_exc_metadata->bw_mask;\n"
-        "\t\tmeta_data->dyn_bw = 0;\n"
-        "\t}\n"
-        "\tif (tx_exc_metadata->valid_gi) {\n"
-        "\t\tmeta_data->valid_guard_interval = 1;\n"
-        "\t\tmeta_data->guard_interval = tx_exc_metadata->guard_interval;\n"
-        "\t}\n"
-        "\tif (tx_exc_metadata->valid_retries) {\n"
-        "\t\tmeta_data->valid_retries = 1;\n"
-        "\t\tmeta_data->retry_limit = tx_exc_metadata->retry_limit;\n"
-        "\t}\n"
-        "}\n"
-    )
-    call_pat = re.compile(
-        r'(dp_tx_add_tx_sniffer_meta_data\(vdev, &msdu_info,[^;]*?\);)')
-    if dtx_src.count(sniffer_tail) == 1 and call_pat.search(dtx_src):
-        dtx_src = dtx_src.replace(sniffer_tail, inj_helper, 1)
-        dtx_src = call_pat.sub(
-            '\\1\n'
-            '\t\t/* cupid v41: apply optional per-frame injection TX params */\n'
-            '\t\tdp_tx_add_injection_metadata(&msdu_info, nbuf,\n'
-            '\t\t\t\t\t     tx_exc_metadata);',
-            dtx_src, count=1)
-        dp_tx_path.write_text(dtx_src)
-        print("OK: patched dp_tx.c (dp_tx_add_injection_metadata + exception call)")
-    else:
-        print("WARN: dp_tx.c sniffer anchors not found; per-frame rate params "
-              "not wired (basic raw injection via ext2 sniffer meta still works)")
-else:
-    print("INFO: dp_tx_add_injection_metadata already present in dp_tx.c")
-
-# ---------------------------------------------------------------------------
-# 4c. Patch cdp_txrx_cmn_struct.h (cupid v41: extend
-#     cdp_tx_exception_metadata with optional injection TX overrides).
-# ---------------------------------------------------------------------------
-cmn_src = cmn_struct_path.read_text()
-if "cupid v41" not in cmn_src:
-    struct_head = "struct cdp_tx_exception_metadata {"
-    i = cmn_src.find(struct_head)
-    j = cmn_src.find("ppdu_cookie;", i) if i >= 0 else -1
-    k = cmn_src.find("\n", j) if j >= 0 else -1
-    if k >= 0:
-        insert_text = (
-            "\t/* cupid v41: optional per-frame injection TX overrides. Every\n"
-            "\t * field is optional: set the matching valid_* bit, otherwise\n"
-            "\t * the firmware default (vdev context / rate adaptation)\n"
-            "\t * applies. Field names and semantics mirror struct\n"
-            "\t * htt_tx_msdu_desc_ext2_t.\n"
-            "\t */\n"
-            "\tuint32_t valid_chanfreq :1,\n"
-            "\t\t valid_preamble  :1,\n"
-            "\t\t valid_mcs_mask  :1,\n"
-            "\t\t valid_nss_mask  :1,\n"
-            "\t\t valid_bw_info   :1,\n"
-            "\t\t valid_gi        :1,\n"
-            "\t\t valid_retries   :1,\n"
-            "\t\t rsvd_cupid      :25;\n"
-            "\tuint8_t  preamble_type; /* htt_tx_ext2_preamble_type_t */\n"
-            "\tuint16_t mcs_mask;      /* bit mask, see htt.h ext2 mcs_mask */\n"
-            "\tuint8_t  nss_mask;\n"
-            "\tuint8_t  bw_mask;       /* HTT_TX_MSDU_EXT2_DESC_BW_* bits */\n"
-            "\tuint8_t  guard_interval;\n"
-            "\tuint8_t  retry_limit;   /* max transmissions incl. initial */\n"
-            "\tuint16_t chanfreq;      /* MHz */\n"
-        )
-        cmn_src = cmn_src[:k + 1] + insert_text + cmn_src[k + 1:]
-        cmn_struct_path.write_text(cmn_src)
-        print("OK: extended cdp_tx_exception_metadata (cupid v41 fields)")
-    else:
-        print("WARN: cdp_tx_exception_metadata not found; "
-              "per-frame injection TX params unavailable")
-else:
-    print("INFO: cdp_tx_exception_metadata already extended (cupid v41)")
-
+# cupid v65: dp_tx.c raw-allow/release-counter, per-frame injection
+# metadata and cdp_tx_exception_metadata extension REMOVED entirely
+# (normal-mode FW RDDM isolation; legacy route needs none of them).
 # cupid v64: dp_main.c monitor-poll/interrupt patches REMOVED entirely.
 # These were dp_exc-legacy hooks running inside dp_interrupt_timer (every
 # mode). Device-recovery loop on normal STA connect (bugreport #63) made
